@@ -32,15 +32,27 @@ NVIDIA offload; it does not itself prove GPU use.
 Validation completed for this checkpoint:
 - 32 unique Python tests passed across six pytest groups.
 - A build without symlink-install and installed CLI plan-only checks passed.
-- One installed straight-case run passed all readiness checks, reached the
-  goal within the declared endpoint thresholds, stopped, and cleaned up.
-- Positive and negative turning cases are implemented but have not yet been
-  runtime-validated with this portable runner.
+- Installed straight, positive-turn, and negative-turn goal runs passed
+  readiness, endpoint thresholds, physical stop, and owned-process cleanup.
+- The evidence retains a straight startup failure at 75 seconds and an initial
+  negative-turn readiness failure at 150 seconds. Neither sent a goal.
+- A later negative-turn attempt using the same declared plan passed.
+  A 150-second startup interval is therefore not a startup reliability guarantee.
 
-The archived straight result is in runtime_validation_suite/straight.json.
-It is one simulation run, not a statistical benchmark, hardware validation,
-trajectory RMSE measurement, or demonstration of general obstacle avoidance.
-Earlier repository experiments are separate evidence.
+The original straight excerpt remains in runtime_validation_suite/straight.json.
+The combined successful and failed attempt excerpts are in
+runtime_validation_suite/results.json, with hashes of the full source evidence.
+
+Each case has one recorded successful goal run. The five recorded development
+attempts include two readiness failures; they are not an independent statistical
+success-rate benchmark. These checks do not validate hardware, trajectory RMSE,
+or general obstacle avoidance. Earlier experiments are separate evidence.
+
+For the turning cases, use fresh output directories:
+
+    ros2 run amr_slam_navigation run_runtime_validation.py --case positive_turn --output ./positive-turn-run --domain-id 219 --startup-seconds 150 --goal-timeout 60 --nvidia-offload --execute-simulation
+
+    ros2 run amr_slam_navigation run_runtime_validation.py --case negative_turn --output ./negative-turn-run --domain-id 219 --startup-seconds 150 --goal-timeout 60 --nvidia-offload --execute-simulation
 
 Outputs include plan.json, observation.json, result.json, launch.log,
 observer.log, and domain-preflight.log. Runtime failure returns a nonzero
