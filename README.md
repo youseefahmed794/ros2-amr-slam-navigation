@@ -73,8 +73,9 @@ terrain/payload robustness and hardware transfer remain unvalidated.
 `dynamic_obstacle_node` publishes synthetic TF and Odometry diagnostics.
 It does not spawn Gazebo collision bodies or feed Nav2 obstacle observations.
 
-The JSON records preserve completed local runs. A portable automated
-runtime reproduction suite remains to be packaged.
+The JSON records preserve completed local runs. The installed portable
+validation CLI, retained attempts, and the RViz map-delivery fix are covered
+in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 
 ## License
 
