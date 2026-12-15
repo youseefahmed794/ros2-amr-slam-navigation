@@ -1,10 +1,6 @@
 Panels:
   - Class: rviz_common/Displays
     Name: Displays
-  - Class: rviz_common/Views
-    Name: Views
-  - Class: nav2_rviz_plugins/Navigation 2
-    Name: Navigation 2
 Visualization Manager:
   Displays:
     - Class: rviz_default_plugins/Grid
@@ -18,21 +14,24 @@ Visualization Manager:
         Value: /robot_description
     - Class: rviz_default_plugins/TF
       Name: TF
-      Value: true
+      Value: false
+      Enabled: false
       Show Names: false
     - Class: rviz_default_plugins/LaserScan
       Name: LaserScan
       Value: true
       Topic:
         Value: /scan
-      Size (m): 0.03
+      Size (m): 0.055
       Color Transformer: FlatColor
       Color: 255; 0; 0
     - Class: rviz_default_plugins/Map
       Name: Global Map
+      Alpha: 0.84
       Value: true
       Topic:
         Value: /map
+        Durability Policy: Transient Local
       Color Scheme: map
     - Class: rviz_default_plugins/Map
       Name: Local Costmap
@@ -53,9 +52,9 @@ Visualization Manager:
       Value: true
       Topic:
         Value: /plan
-      Color: 0; 255; 0
+      Color: 10; 166; 75
       Line Style: Billboards
-      Width: 0.03
+      Line Width: 0.055
     - Class: rviz_default_plugins/Path
       Name: Local Plan
       Value: true
@@ -66,7 +65,8 @@ Visualization Manager:
       Width: 0.02
     - Class: rviz_default_plugins/PoseArray
       Name: AMCL Particles
-      Value: true
+      Value: false
+      Enabled: false
       Topic:
         Value: /particle_cloud
       Arrow Length: 0.05
@@ -84,6 +84,6 @@ Visualization Manager:
     Current:
       Class: rviz_default_plugins/TopDownOrtho
       Name: TopDown
-      Scale: 15
+      Scale: 99
       X: 0
       Y: 0

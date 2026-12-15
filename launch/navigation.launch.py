@@ -58,7 +58,7 @@ def launch_nodes(context):
             package='ros_gz_sim',
             executable='create',
             arguments=['-world', 'warehouse_nav', '-name', 'amr',
-                       '-topic', '/robot_description', '-z', '0.01'],
+                       '-topic', '/robot_description', '-x', '-2.0', '-z', '0.01'],
             output='screen',
         ),
 

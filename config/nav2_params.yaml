@@ -45,7 +45,7 @@ amcl:
     scan_topic: /scan
     set_initial_pose: true
     initial_pose:
-      x: 0.0
+      x: -2.0
       y: 0.0
       z: 0.0
       yaw: 0.0
@@ -73,6 +73,7 @@ controller_server:
   ros__parameters:
     use_sim_time: true
     controller_frequency: 20.0
+    odom_topic: /wheel_odom
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.5
     min_theta_velocity_threshold: 0.001
@@ -222,7 +223,7 @@ local_costmap:
       robot_radius: 0.22
       plugins: ['obstacle_layer', 'inflation_layer']
       obstacle_layer:
-        plugin: nav2_costmap_2d::ObstacleCostLayer
+        plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
         observation_sources: scan
         scan:
@@ -257,7 +258,7 @@ global_costmap:
         plugin: nav2_costmap_2d::StaticLayer
         map_subscribe_transient_local: true
       obstacle_layer:
-        plugin: nav2_costmap_2d::ObstacleCostLayer
+        plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
         observation_sources: scan
         scan:

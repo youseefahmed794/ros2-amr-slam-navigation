@@ -22,6 +22,8 @@
 
   <link name="base_link">
     <inertial>
+      <!-- Keep the rear caster loaded with the forward LiDAR installed. -->
+      <origin xyz="-0.075 0 0"/>
       <mass value="8.0"/>
       <inertia ixx="0.08" ixy="0" ixz="0" iyy="0.17" iyz="0" izz="0.22"/>
     </inertial>
@@ -142,6 +144,7 @@
       <child_frame_id>base_footprint</child_frame_id>
       <max_linear_velocity>1.5</max_linear_velocity>
       <max_angular_velocity>2.0</max_angular_velocity>
+      <min_linear_acceleration>-2.5</min_linear_acceleration>
       <max_linear_acceleration>2.5</max_linear_acceleration>
     </plugin>
     <plugin filename="gz-sim-joint-state-publisher-system"
@@ -189,6 +192,7 @@
       <always_on>true</always_on>
       <update_rate>10</update_rate>
       <topic>/scan</topic>
+      <gz_frame_id>laser_link</gz_frame_id>
       <lidar>
         <scan>
           <horizontal>
