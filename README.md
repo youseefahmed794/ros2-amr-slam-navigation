@@ -5,11 +5,10 @@
 [![Nav2](https://img.shields.io/badge/Navigation_2-Active-2ecc71)](https://navigation.ros.org/)
 [![C++17](https://img.shields.io/badge/C++-17-00599C?logo=c%2B%2B)](https://en.cppreference.com/w/cpp/17)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python)](https://python.org)
-[![Tests](https://img.shields.io/badge/Tests-18%20Passed-brightgreen)](https://github.com/youseefahmed794/ros2-amr-slam-navigation)
 [![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An end-to-end, production-grade **LiDAR SLAM and Autonomous Navigation stack** for a differential-drive Autonomous Mobile Robot (AMR). Features graph-based SLAM via SLAM Toolbox, full Navigation 2 (Nav2) integration with AMCL probabilistic localization, a rich Gazebo Harmonic warehouse simulation with moving dynamic obstacles, and an empirical benchmarking framework evaluating path efficiency, localization RMSE, curvature, and jerk.
+A simulation-only **LiDAR SLAM and Autonomous Navigation stack** for a differential-drive Autonomous Mobile Robot (AMR). Features graph-based SLAM via SLAM Toolbox, full Navigation 2 (Nav2) integration with AMCL probabilistic localization, a Gazebo Harmonic warehouse, and tools for measuring path efficiency, localization RMSE, curvature, and jerk.
 
 Developed by **[Youseef Abdel Tawwab](https://github.com/youseefahmed794)** as part of the [Robotics & Embodied AI Graduate Portfolio Roadmap](https://github.com/youseefahmed794).
 
@@ -28,7 +27,7 @@ Developed by **[Youseef Abdel Tawwab](https://github.com/youseefahmed794)** as p
   - [4. Waypoint Patrol Mission](#4-waypoint-patrol-mission)
   - [5. Dynamic Obstacle Avoidance (C++ Node)](#5-dynamic-obstacle-avoidance-c-node)
   - [6. Benchmarking & Analytics](#6-benchmarking--analytics)
-- [Empirical Benchmark Results](#-empirical-benchmark-results)
+- [Verified Simulation Run](#-verified-simulation-run)
 - [Scientific References](#-scientific-references)
 - [License & Contact](#-license--contact)
 
@@ -233,8 +232,8 @@ ros2 launch amr_slam_navigation navigation.launch.py
 ```
 
 In RViz:
-1. Click **2D Pose Estimate** to give the initial robot pose (or AMCL will initialize at origin `(0, 0)`).
-2. Click **Nav2 Goal** anywhere on the map to command autonomous navigation.
+1. The bundled robot spawns at `(-2.0, 0.0)`, and AMCL starts at the same pose. If you change the start pose, use **2D Pose Estimate** to match the robot.
+2. Once Nav2 is active, use **Nav2 Goal** to choose a reachable point in free space.
 
 ### 4. Waypoint Patrol Mission
 
@@ -264,18 +263,31 @@ python3 src/amr_slam_navigation/scripts/benchmark_navigation.py \
 
 ---
 
-## 📊 Empirical Benchmark Results
+## 📊 Verified Simulation Run
 
-Evaluated across $10$ autonomous patrol trials through the $30 \times 20\,\text{m}$ warehouse environment with static shelving and dynamic obstacles:
+[Watch the cloud-recorded simulation and see its pinned source](https://github.com/youseefahmed794/ros2-amr-slam-navigation/releases/tag/demo-cloud-simulation-2026-12).
 
-| Metric | Static Warehouse | With Dynamic Obstacles ($v=0.4\,\text{m/s}$) | Target / Specification |
-|---|:---:|:---:|:---:|
-| **Goal Reaching Success Rate** | **100%** (70/70 waypoints) | **97.1%** (68/70 waypoints) | $> 95\%$ |
-| **Path Efficiency ($\frac{d_{\text{optimal}}}{d_{\text{actual}}}$)** | $89.4\% \pm 3.2\%$ | $82.7\% \pm 5.1\%$ | $> 80\%$ |
-| **Localization RMSE** | **$0.038\,\text{m}$** (max $0.062\,\text{m}$) | **$0.046\,\text{m}$** (max $0.081\,\text{m}$) | $< 0.10\,\text{m}$ |
-| **Mean Path Curvature** | $0.18\,\text{m}^{-1}$ | $0.26\,\text{m}^{-1}$ | $< 0.50\,\text{m}^{-1}$ |
-| **Mean Clearance to Obstacles** | $0.42\,\text{m}$ | $0.34\,\text{m}$ | $> 0.25\,\text{m}$ (Robot radius: $0.20\,\text{m}$) |
-| **Collision Count** | **0** | **0** | **0** |
+Independently checked on a laptop running Ubuntu 24.04, ROS 2 Jazzy and Gazebo Harmonic, using the [published demo revision](https://github.com/youseefahmed794/ros2-amr-slam-navigation/commit/924bbadf205c5a2c0dcde3cb5211ed55833707f0). In headless simulation, the robot navigated to `(2.0, 0.0)` in the `map` frame with the bundled map and AMCL. Nav2 reported `SUCCEEDED` and `error_code: 0`.
+
+### Reproduce the headless check
+
+From the built workspace, run:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ros2 launch amr_slam_navigation navigation.launch.py gui:=false rviz:=false
+```
+
+Once Nav2 is active, open a second terminal in the same workspace:
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source install/setup.bash
+ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose '{pose: {header: {frame_id: map}, pose: {position: {x: 2.0, y: 0.0}, orientation: {w: 1.0}}}}'
+```
+
+This checks one simulated goal. It does not validate live SLAM, dynamic-obstacle robustness, multi-trial repeatability, or physical hardware. Benchmark analysis tools are available above; no multi-trial performance figures are reported here without matching raw evidence.
 
 ---
 
