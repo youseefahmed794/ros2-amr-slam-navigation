@@ -28,6 +28,12 @@ Errors above use endpoint simulation ground truth, not trajectory RMSE.
 and adjacent observation JSON files preserve the measured results.
 Readiness checks in those observations were recorded before each goal.
 
+A separate single-run Gazebo Harmonic + RViz2 cloud demo navigating around
+the warehouse pillar using simulated LiDAR, AMCL, and the prepared map is
+archived at [`demo-cloud-simulation-2026-12`](https://github.com/youseefahmed794/ros2-amr-slam-navigation/releases/tag/demo-cloud-simulation-2026-12)
+(`NavigateToPose` returned `SUCCEEDED`; final goal offset `0.113 m`).
+
+
 ## Simulation model
 
 Spawn position is (1.5, 0), avoiding the pillar at the origin.
