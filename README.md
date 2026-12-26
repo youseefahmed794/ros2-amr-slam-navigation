@@ -9,7 +9,10 @@
 [![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-An end-to-end, production-grade **LiDAR SLAM and Autonomous Navigation stack** for a differential-drive Autonomous Mobile Robot (AMR). Features graph-based SLAM via SLAM Toolbox, full Navigation 2 (Nav2) integration with AMCL probabilistic localization, a rich Gazebo Harmonic warehouse simulation with moving dynamic obstacles, and an empirical benchmarking framework evaluating path efficiency, localization RMSE, curvature, and jerk.
+A **research simulation prototype** for LiDAR mapping and autonomous ground-robot navigation using ROS 2 Jazzy, Gazebo Harmonic, SLAM Toolbox and Nav2. This repository is not production-qualified or hardware-validated.
+
+> [!IMPORTANT]
+> The configuration, measured results and validation described below are historical. [Review candidate PR #2](https://github.com/youseefahmed794/ros2-amr-slam-navigation/pull/2) documents the revised Smac Hybrid-A*/Regulated Pure Pursuit configuration, recorded runtime checks and localization-topic correction. These changes are not merged into `main`. [Watch the single-run December simulation release](https://github.com/youseefahmed794/ros2-amr-slam-navigation/releases/tag/demo-cloud-simulation-2026-12) (goal action succeeded; final endpoint offset 0.113 m, not trajectory RMSE or a statistical success rate).
 
 Developed by **[Youseef Abdel Tawwab](https://github.com/youseefahmed794)** as part of the [Robotics & Embodied AI Graduate Portfolio Roadmap](https://github.com/youseefahmed794).
 
@@ -266,7 +269,7 @@ python3 src/amr_slam_navigation/scripts/benchmark_navigation.py \
 
 ## 📊 Empirical Benchmark Results
 
-Evaluated across $10$ autonomous patrol trials through the $30 \times 20\,\text{m}$ warehouse environment with static shelving and dynamic obstacles:
+Historical table retained for audit. Its reference-frame and timestamp validity and provenance are not yet established for a reproducible AMCL trajectory benchmark. Do not cite these numbers as validated navigation performance. See [PR #2](https://github.com/youseefahmed794/ros2-amr-slam-navigation/pull/2) for the subsequent review candidate and archived single-goal endpoint evidence.
 
 | Metric | Static Warehouse | With Dynamic Obstacles ($v=0.4\,\text{m/s}$) | Target / Specification |
 |---|:---:|:---:|:---:|
