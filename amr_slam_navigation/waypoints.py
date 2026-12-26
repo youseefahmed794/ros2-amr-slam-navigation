@@ -43,3 +43,20 @@ def load_waypoints_file(file_path: str | Path) -> List[Tuple[float, float, float
 
     return [(float(wp['x']), float(wp['y']), float(wp.get('yaw', 0.0)))
             for wp in data['waypoints']]
+
+
+def select_pose_source(use_amcl_pose: bool, pose_topic: str) -> Tuple[str, str]:
+    """Return (topic, frame_label) for localization evaluation."""
+    if use_amcl_pose:
+        return (pose_topic or '/amcl_pose'), 'map (amcl)'
+    resolved = '/wheel_odom' if not pose_topic or pose_topic == '/amcl_pose' else pose_topic
+    return resolved, 'odom (wheel_odom)'
+
+
+def extract_pose_tuple(msg: Any) -> Tuple[float, float, float, float]:
+    """Extract (x, y, yaw, stamp_s) from Odometry or PoseWithCovarianceStamped."""
+    stamp = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+    pos = msg.pose.pose.position
+    yaw = euler_from_quaternion(msg.pose.pose.orientation)
+    return float(pos.x), float(pos.y), float(yaw), stamp
+

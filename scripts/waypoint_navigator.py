@@ -22,7 +22,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
-from geometry_msgs.msg import PoseStamped as RosPoseStamped
+from geometry_msgs.msg import PoseStamped as RosPoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry, Path as NavPath
 
 try:
@@ -37,7 +37,11 @@ from amr_slam_navigation.nav_benchmarks import (
     PoseStamped, NavigationMetrics, evaluate_navigation,
 )
 from amr_slam_navigation.waypoints import (
-    DEFAULT_WAYPOINTS, euler_from_quaternion, load_waypoints_file,
+    DEFAULT_WAYPOINTS,
+    euler_from_quaternion,
+    extract_pose_tuple,
+    load_waypoints_file,
+    select_pose_source,
 )
 
 
@@ -63,40 +67,47 @@ class WaypointNavigatorNode(Node):
         self.declare_parameter('output_file', '/tmp/nav_benchmark.json')
         self.declare_parameter('xy_tolerance', 0.25)
         self.declare_parameter('yaw_tolerance', 0.30)
+        self.declare_parameter('use_amcl_pose', True)
+        self.declare_parameter('pose_topic', '/amcl_pose')
+
+        use_amcl = bool(self.get_parameter('use_amcl_pose').value)
+        configured_topic = str(self.get_parameter('pose_topic').value)
+        self.pose_topic, self.pose_source_label = select_pose_source(
+            use_amcl, configured_topic
+        )
 
         # Recorded data
         self.estimated_path: list[PoseStamped] = []
         self.ground_truth_path: list[PoseStamped] = []
 
         # Subscribers
-        qos = QoSProfile(depth=10,
-                         reliability=ReliabilityPolicy.BEST_EFFORT,
-                         durability=DurabilityPolicy.VOLATILE)
+        gt_qos = QoSProfile(depth=10,
+                            reliability=ReliabilityPolicy.BEST_EFFORT,
+                            durability=DurabilityPolicy.VOLATILE)
+        if use_amcl:
+            pose_qos = QoSProfile(depth=10,
+                                  reliability=ReliabilityPolicy.RELIABLE,
+                                  durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            self.create_subscription(
+                PoseWithCovarianceStamped, self.pose_topic, self._pose_callback, pose_qos)
+        else:
+            self.create_subscription(
+                Odometry, self.pose_topic, self._pose_callback, gt_qos)
 
         self.create_subscription(
-            Odometry, '/wheel_odom', self._odom_callback, qos)
-        self.create_subscription(
-            Odometry, '/ground_truth', self._gt_callback, qos)
+            Odometry, '/ground_truth', self._gt_callback, gt_qos)
 
-        self.get_logger().info('WaypointNavigator initialized')
+        self.get_logger().info(
+            f'WaypointNavigator initialized (evaluating {self.pose_source_label} on {self.pose_topic})'
+        )
 
-    def _odom_callback(self, msg: Odometry):
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        yaw = euler_from_quaternion(msg.pose.pose.orientation)
-        self.estimated_path.append(PoseStamped(
-            x=msg.pose.pose.position.x,
-            y=msg.pose.pose.position.y,
-            yaw=yaw, stamp=stamp,
-        ))
+    def _pose_callback(self, msg):
+        x, y, yaw, stamp = extract_pose_tuple(msg)
+        self.estimated_path.append(PoseStamped(x=x, y=y, yaw=yaw, stamp=stamp))
 
     def _gt_callback(self, msg: Odometry):
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
-        yaw = euler_from_quaternion(msg.pose.pose.orientation)
-        self.ground_truth_path.append(PoseStamped(
-            x=msg.pose.pose.position.x,
-            y=msg.pose.pose.position.y,
-            yaw=yaw, stamp=stamp,
-        ))
+        x, y, yaw, stamp = extract_pose_tuple(msg)
+        self.ground_truth_path.append(PoseStamped(x=x, y=y, yaw=yaw, stamp=stamp))
 
     def load_waypoints(self) -> list[tuple[float, float, float]]:
         """Load waypoints from YAML file or use defaults."""
@@ -184,6 +195,8 @@ def main():
 
         output_file = node.get_parameter('output_file').value
         report = {
+            'pose_topic': node.pose_topic,
+            'pose_source': node.pose_source_label,
             'total_waypoints': len(results),
             'succeeded': sum(1 for r in results
                              if r['nav2_result'] == 'SUCCEEDED'),

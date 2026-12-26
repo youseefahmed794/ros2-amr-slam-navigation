@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "case": "straight",
+  "startup_seconds": 150,
+  "goal_timeout_seconds": 60,
+  "readiness_checks_before_goal": {
+    "all_lifecycle_nodes_active": true,
+    "both_action_servers_ready": true,
+    "both_footprints_published": true,
+    "bridge_subscribes_to_smoothed_command": true,
+    "clock_advancing": true,
+    "controller_and_behaviors_feed_velocity_smoother": true,
+    "initial_localization_position_within_0_25_m": true,
+    "initial_localization_yaw_within_0_25_rad": true,
+    "map_and_both_costmaps_received": true,
+    "no_nonzero_commands_seen": true,
+    "smoothed_command_is_only_cmd_vel_publisher": true,
+    "tf_chain_available": true,
+    "valid_lidar_received": true
+  },
+  "navigation_result": {
+    "accepted": true,
+    "displacement_m": 0.8083911343243169,
+    "error_code": 0,
+    "error_msg": "",
+    "evaluation_checks": {
+      "action_succeeded": true,
+      "finite_measurements": true,
+      "no_safety_abort": true,
+      "physically_stopped": true,
+      "position_within_threshold": true,
+      "sufficient_displacement": true,
+      "yaw_within_threshold": true,
+      "zero_command": true
+    },
+    "final_ground_truth": [
+      2.308390843157637,
+      0.0006861125428964318,
+      0.011090626164700074
+    ],
+    "final_position_error_m": 0.1916103852515899,
+    "final_truth_speed": [
+      0.0,
+      0.0
+    ],
+    "final_yaw_error_rad": 0.011090626164700074,
+    "initial_ground_truth": [
+      1.4999999999983804,
+      -9.364558862991238e-19,
+      4.2999072669187265e-18
+    ],
+    "last_command": [
+      0.0,
+      0.0
+    ],
+    "passed": true,
+    "request_sent": true,
+    "safety_abort": null,
+    "status": 4,
+    "target_map_pose": [
+      2.5,
+      0.0,
+      0.0
+    ]
+  },
+  "cleanup_passed": true,
+  "source_observation_sha256": "590f6cb3e35019e3e62d789d23ab8b36bafb472d340149c7ea404ee773370759",
+  "source_result_sha256": "52ee33c3163624bd492dc211fcccc40744ac6fde8860ed683c0b4763487b07a9",
+  "unique_python_tests_passed": 32,
+  "runtime_repetitions": 1,
+  "portable_turning_cases_runtime_verified": false
+}
