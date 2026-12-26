@@ -4,6 +4,8 @@ Research simulation prototype using ROS 2 Jazzy, Gazebo Harmonic,
 SLAM Toolbox and Nav2. The configured planner is Smac Hybrid-A*;
 the controller is Regulated Pure Pursuit.
 
+> **Evidence boundary:** This is a research simulation prototype, not a production-qualified or hardware-validated system. The earlier patrol table is [retained in Git history](https://github.com/youseefahmed794/ros2-amr-slam-navigation/blob/a2a4f3eadf8e0be43917740fe8c0a515194f7f42/README.md) for audit only. Its reference-frame, timestamp validity and provenance are not established for a reproducible AMCL trajectory benchmark; do not cite that table as validated navigation performance. The archived December single-goal run below reports an endpoint offset, not trajectory RMSE or a statistical success rate.
+
 ## Recorded validation
 
 Local validation on 2026-11-22:
