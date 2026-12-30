@@ -42,7 +42,8 @@ jobs:
           set -eo pipefail
           test "$(df -Pk . | awk 'NR==2{print $4}')" -ge 2097152
           mkdir -p /tmp/warehouse_stationary_ws/src/amr_slam_navigation
-          git archive HEAD | tar -x -C /tmp/warehouse_stationary_ws/src/amr_slam_navigation
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD | tar -x -C /tmp/warehouse_stationary_ws/src/amr_slam_navigation
           python3 -B test/stationary_ci/stationary.py --strip-bridge /tmp/warehouse_stationary_ws/src/amr_slam_navigation/config/gazebo_bridge.yaml
           source /opt/ros/jazzy/setup.bash
           cd /tmp/warehouse_stationary_ws
