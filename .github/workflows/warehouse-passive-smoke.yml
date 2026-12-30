@@ -1,0 +1,34 @@
+name: Warehouse Passive Synthetic ROS2 Smoke
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'test/passive_ci/**'
+      - '.github/workflows/warehouse-passive-smoke.yml'
+permissions:
+  contents: read
+jobs:
+  synthetic-passive:
+    if: github.head_ref == 'review/warehouse-passive-ros2-smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    container:
+      image: ros:jazzy-ros-base
+    steps:
+      - name: Checkout review candidate
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Synthetic typed message smoke, localhost only
+        shell: bash
+        env:
+          ROS_DOMAIN_ID: '107'
+          ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+          ROS_STATIC_PEERS: ''
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/jazzy/setup.bash
+          set -u
+          timeout --signal=TERM --kill-after=2s 20s python3 -B test/passive_ci/smoke.py
