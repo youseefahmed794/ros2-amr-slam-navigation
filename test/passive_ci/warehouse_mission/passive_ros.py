@@ -15,7 +15,12 @@ def fields(msg, topic):
                 child_frame_id=getattr(msg, "child_frame_id", None),
                 source_ros_ns=stamp_ns(msg.header.stamp),
                 position=[p.x,p.y,p.z], quaternion=[q.x,q.y,q.z,q.w],
-                covariance=list(msg.pose.covariance), valid=True)
+                # ROS2 fixed-size float64 arrays can yield NumPy float64
+                # scalars; normalize only float subtypes, not strings/bools
+                # or other objects. The replay retains strict length, finite
+                # number and covariance checks.
+                covariance=[float(v) if isinstance(v, float) else v
+                            for v in msg.pose.covariance], valid=True)
 
 class PassiveAdapter:
     """Receives callbacks serially, with caller-supplied ROS and steady time.
