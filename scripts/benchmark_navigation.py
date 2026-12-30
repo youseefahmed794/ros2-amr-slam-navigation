@@ -31,11 +31,13 @@ except ImportError:
 
 
 def load_results(results_dir: Path) -> list[dict]:
-    """Load all JSON benchmark results from a directory."""
+    """Load trial reports with a waypoint list, excluding summaries and metadata."""
     results = []
     for f in sorted(results_dir.glob('*.json')):
         with open(f) as fh:
             data = json.load(fh)
+            if not isinstance(data, dict) or not isinstance(data.get('waypoints'), list):
+                continue
             data['_filename'] = f.name
             results.append(data)
     return results
@@ -181,6 +183,9 @@ def main():
         return
 
     summary = summarize_results(results)
+    if not summary:
+        print(f'No waypoint data found in {results_dir}')
+        return
 
     # Collect all waypoint data for plotting
     all_waypoints = []
