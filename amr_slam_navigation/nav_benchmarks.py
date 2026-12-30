@@ -8,8 +8,8 @@ optimal straight-line distances.
 from __future__ import annotations
 
 import math
-import time
-from dataclasses import dataclass, field
+from bisect import bisect_left
+from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -22,6 +22,7 @@ class PoseStamped:
     y: float
     yaw: float
     stamp: float  # seconds
+    frame_id: str = "common"  # pre-aligned offline inputs
 
 
 @dataclass
@@ -35,8 +36,8 @@ class NavigationMetrics:
 
     # Path quality
     path_length: float = 0.0
-    optimal_distance: float = 0.0
-    path_efficiency: float = 0.0  # optimal / actual (1.0 = perfect)
+    optimal_distance: Optional[float] = None
+    path_efficiency: Optional[float] = None  # optimal / actual (1.0 = perfect)
 
     # Smoothness
     mean_curvature: float = 0.0
@@ -44,11 +45,15 @@ class NavigationMetrics:
     jerk_metric: float = 0.0
 
     # Localization
-    mean_localization_error: float = 0.0
-    max_localization_error: float = 0.0
-    localization_rmse: float = 0.0
-    rpe_trans_rmse: float = 0.0
-    rpe_rot_rmse: float = 0.0
+    mean_localization_error: Optional[float] = None
+    max_localization_error: Optional[float] = None
+    localization_rmse: Optional[float] = None
+    rpe_trans_rmse: Optional[float] = None
+    rpe_rot_rmse: Optional[float] = None
+    localization_status: str = "no_estimates"
+    estimate_count: int = 0
+    localization_pairs: int = 0
+    rpe_intervals: int = 0
 
     # Safety
     min_obstacle_clearance: float = float('inf')
@@ -56,23 +61,29 @@ class NavigationMetrics:
 
     def to_dict(self) -> dict:
         """Serialize to JSON-friendly dictionary."""
+        def rounded(value, digits):
+            return round(value, digits) if value is not None and math.isfinite(value) else None
         return {
-            'goal_reached': self.goal_reached,
-            'goal_xy_error_m': round(self.goal_xy_error, 4),
-            'goal_yaw_error_rad': round(self.goal_yaw_error, 4),
-            'time_to_goal_s': round(self.time_to_goal, 2),
-            'path_length_m': round(self.path_length, 3),
-            'optimal_distance_m': round(self.optimal_distance, 3),
-            'path_efficiency': round(self.path_efficiency, 4),
-            'mean_curvature': round(self.mean_curvature, 4),
-            'max_curvature': round(self.max_curvature, 4),
-            'jerk_metric': round(self.jerk_metric, 4),
-            'mean_localization_error_m': round(self.mean_localization_error, 4),
-            'max_localization_error_m': round(self.max_localization_error, 4),
-            'localization_rmse_m': round(self.localization_rmse, 4),
-            'rpe_trans_rmse_m': round(self.rpe_trans_rmse, 4),
-            'rpe_rot_rmse_rad': round(self.rpe_rot_rmse, 4),
-            'min_obstacle_clearance_m': round(self.min_obstacle_clearance, 4),
+            'localization_status': self.localization_status,
+            'estimate_count': self.estimate_count,
+            'localization_pairs': self.localization_pairs,
+            'rpe_intervals': self.rpe_intervals,
+            'goal_reached': self.goal_reached if math.isfinite(self.goal_xy_error) else None,
+            'goal_xy_error_m': rounded(self.goal_xy_error, 4),
+            'goal_yaw_error_rad': rounded(self.goal_yaw_error, 4),
+            'time_to_goal_s': rounded(self.time_to_goal, 2),
+            'path_length_m': rounded(self.path_length, 3),
+            'optimal_distance_m': rounded(self.optimal_distance, 3),
+            'path_efficiency': rounded(self.path_efficiency, 4),
+            'mean_curvature': rounded(self.mean_curvature, 4),
+            'max_curvature': rounded(self.max_curvature, 4),
+            'jerk_metric': rounded(self.jerk_metric, 4),
+            'mean_localization_error_m': rounded(self.mean_localization_error, 4),
+            'max_localization_error_m': rounded(self.max_localization_error, 4),
+            'localization_rmse_m': rounded(self.localization_rmse, 4),
+            'rpe_trans_rmse_m': rounded(self.rpe_trans_rmse, 4),
+            'rpe_rot_rmse_rad': rounded(self.rpe_rot_rmse, 4),
+            'min_obstacle_clearance_m': rounded(self.min_obstacle_clearance, 4),
             'collision_count': self.collision_count,
         }
 
@@ -123,29 +134,55 @@ def compute_curvature(poses: List[PoseStamped]) -> Tuple[float, float]:
     return float(np.mean(curvatures)), float(np.max(curvatures))
 
 
-def compute_localization_error(estimated: List[PoseStamped],
-                                ground_truth: List[PoseStamped]
-                                ) -> Tuple[float, float, float]:
-    """
-    Compute mean, max, and RMSE of localization error.
-    Matches poses by nearest timestamp.
-    """
-    if not estimated or not ground_truth:
-        return 0.0, 0.0, 0.0
+def _validate_streams(*streams):
+    for poses in streams:
+        previous = None
+        for pose in poses:
+            if not all(math.isfinite(v) for v in (pose.stamp, pose.x, pose.y, pose.yaw)):
+                raise ValueError("nonfinite_pose")
+            if pose.stamp < 0 or (previous is not None and pose.stamp <= previous):
+                raise ValueError("invalid_timestamps")
+            previous = pose.stamp
+    # Default frame 'common' is for already aligned offline arrays only.
+    frames = {p.frame_id for stream in streams for p in stream}
+    if frames and (len(frames) != 1 or not all(frames)):
+        raise ValueError("incompatible_frames")
 
-    gt_times = np.array([p.stamp for p in ground_truth])
-    errors = []
+
+def _aligned_pairs(estimated, ground_truth, max_gap_s=0.1):
+    """Return one entry per estimate. None preserves an unpaired timestamp."""
+    if not math.isfinite(max_gap_s) or max_gap_s <= 0:
+        raise ValueError("invalid_gap")
+    _validate_streams(estimated, ground_truth)
+    stamps = [p.stamp for p in ground_truth]
+    pairs = []
     for est in estimated:
-        idx = np.argmin(np.abs(gt_times - est.stamp))
-        gt = ground_truth[idx]
-        err = math.hypot(est.x - gt.x, est.y - gt.y)
-        errors.append(err)
+        i = bisect_left(stamps, est.stamp)
+        if i < len(stamps) and stamps[i] == est.stamp:
+            pairs.append((est, ground_truth[i]))
+        elif 0 < i < len(stamps) and stamps[i] - stamps[i-1] <= max_gap_s + 1e-12:
+            a, b = ground_truth[i-1], ground_truth[i]
+            w = (est.stamp - a.stamp) / (b.stamp - a.stamp)
+            angle = math.atan2(math.sin(b.yaw - a.yaw), math.cos(b.yaw - a.yaw))
+            gt = PoseStamped(a.x + w*(b.x-a.x), a.y + w*(b.y-a.y),
+                             a.yaw + w*angle, est.stamp, est.frame_id)
+            pairs.append((est, gt))
+        else:
+            pairs.append(None)
+    return pairs
 
-    errors_arr = np.array(errors)
-    mean_err = float(np.mean(errors_arr))
-    max_err = float(np.max(errors_arr))
-    rmse = float(np.sqrt(np.mean(errors_arr ** 2)))
-    return mean_err, max_err, rmse
+
+def _position_stats(pairs):
+    errors = [math.hypot(est.x - gt.x, est.y - gt.y)
+              for est, gt in (p for p in pairs if p is not None)]
+    if not errors:
+        return None, None, None
+    return float(np.mean(errors)), max(errors), math.hypot(*errors) / math.sqrt(len(errors))
+
+
+def compute_localization_error(estimated, ground_truth, *, max_gap_s=0.1):
+    """Sample mean, max and RMSE, or three None values without temporal overlap."""
+    return _position_stats(_aligned_pairs(estimated, ground_truth, max_gap_s))
 
 
 def compute_jerk(poses: List[PoseStamped]) -> float:
@@ -185,55 +222,47 @@ def compute_jerk(poses: List[PoseStamped]) -> float:
     return float(np.mean(jerks)) if jerks else 0.0
 
 
-def compute_relative_pose_error(
-    estimated: List[PoseStamped],
-    ground_truth: List[PoseStamped],
-    delta_steps: int = 1,
-) -> Tuple[float, float, float, float]:
-    """Calculate Relative Pose Error (RPE) across delta_steps intervals.
+def _local_displacement(a, b):
+    dx, dy = b.x - a.x, b.y - a.y
+    c, s = math.cos(a.yaw), math.sin(a.yaw)
+    return c*dx + s*dy, -s*dx + c*dy, b.yaw - a.yaw
 
-    Measures odometry and SLAM drift per unit interval:
-    Delta_T_gt = T_gt(t)^(-1) * T_gt(t+delta)
-    Delta_T_est = T_est(t)^(-1) * T_est(t+delta)
-    Error = Delta_T_gt^(-1) * Delta_T_est
 
-    Returns:
-        Tuple of (rpe_trans_mean, rpe_trans_rmse, rpe_rot_mean, rpe_rot_rmse)
+def _relative_stats(pairs, delta_steps):
+    if type(delta_steps) is not int or delta_steps < 1:
+        raise ValueError("delta_steps must be a positive integer")
+    trans, rot = [], []
+    last_missing = -1
+    for i, pair in enumerate(pairs):
+        if pair is None:
+            last_missing = i
+            continue
+        j = i - delta_steps
+        if j <= last_missing:
+            continue
+        e0, g0 = pairs[j]
+        e1, g1 = pair
+        ex, ey, ea = _local_displacement(e0, e1)
+        gx, gy, ga = _local_displacement(g0, g1)
+        # The final inverse ground-truth rotation preserves the vector norm.
+        trans.append(math.hypot(ex-gx, ey-gy))
+        rot.append(abs(math.atan2(math.sin(ea-ga), math.cos(ea-ga))))
+    if not trans:
+        return (None, None, None, None), 0
+    n = len(trans)
+    stats = (float(np.mean(trans)), math.hypot(*trans)/math.sqrt(n),
+             float(np.mean(rot)), math.hypot(*rot)/math.sqrt(n))
+    return stats, n
+
+
+def compute_relative_pose_error(estimated, ground_truth, delta_steps=1, *, max_gap_s=0.1):
+    """SE(2) relative translation and angle mean/RMSE on paired estimate steps.
+
+    Interpolate truth at the estimate stamps. Never compress out a missing
+    estimate/truth pair to form a longer interval. Return None without intervals.
     """
-    n = min(len(estimated), len(ground_truth))
-    if n <= delta_steps:
-        return 0.0, 0.0, 0.0, 0.0
-
-    trans_errors = []
-    rot_errors = []
-
-    for i in range(n - delta_steps):
-        j = i + delta_steps
-        dx_gt = ground_truth[j].x - ground_truth[i].x
-        dy_gt = ground_truth[j].y - ground_truth[i].y
-        dyaw_gt = ground_truth[j].yaw - ground_truth[i].yaw
-
-        dx_est = estimated[j].x - estimated[i].x
-        dy_est = estimated[j].y - estimated[i].y
-        dyaw_est = estimated[j].yaw - estimated[i].yaw
-
-        trans_err = math.hypot(dx_est - dx_gt, dy_est - dy_gt)
-        trans_errors.append(trans_err)
-
-        rot_err = abs(math.atan2(
-            math.sin(dyaw_est - dyaw_gt), math.cos(dyaw_est - dyaw_gt)
-        ))
-        rot_errors.append(rot_err)
-
-    trans_arr = np.array(trans_errors)
-    rot_arr = np.array(rot_errors)
-
-    trans_mean = float(np.mean(trans_arr))
-    trans_rmse = float(np.sqrt(np.mean(trans_arr ** 2)))
-    rot_mean = float(np.mean(rot_arr))
-    rot_rmse = float(np.sqrt(np.mean(rot_arr ** 2)))
-
-    return trans_mean, trans_rmse, rot_mean, rot_rmse
+    pairs = _aligned_pairs(estimated, ground_truth, max_gap_s)
+    return _relative_stats(pairs, delta_steps)[0]
 
 
 def evaluate_navigation(
@@ -249,34 +278,49 @@ def evaluate_navigation(
     if not path:
         return metrics
 
+    metrics.estimate_count = len(path)
+    try:
+        _validate_streams(path)
+    except ValueError as error:
+        metrics.localization_status = str(error)
+        return metrics
     start = path[0]
     end = path[-1]
 
-    # Goal reaching
-    metrics.goal_xy_error = math.hypot(end.x - goal.x, end.y - goal.y)
-    metrics.goal_yaw_error = abs(math.atan2(
-        math.sin(end.yaw - goal.yaw), math.cos(end.yaw - goal.yaw)))
-    metrics.goal_reached = (metrics.goal_xy_error <= xy_tolerance and
-                            metrics.goal_yaw_error <= yaw_tolerance)
     metrics.time_to_goal = end.stamp - start.stamp
-
-    # Path quality
     metrics.path_length = compute_path_length(path)
-    metrics.optimal_distance = math.hypot(goal.x - start.x, goal.y - start.y)
-    metrics.path_efficiency = compute_path_efficiency(
-        metrics.path_length, start, goal)
+    # Nav2 goals are in map. Wheel odometry may be in an unrelated frame.
+    if goal.frame_id == start.frame_id:
+        metrics.goal_xy_error = math.hypot(end.x - goal.x, end.y - goal.y)
+        metrics.goal_yaw_error = abs(math.atan2(
+            math.sin(end.yaw - goal.yaw), math.cos(end.yaw - goal.yaw)))
+        metrics.goal_reached = (metrics.goal_xy_error <= xy_tolerance and
+                                metrics.goal_yaw_error <= yaw_tolerance)
+        metrics.optimal_distance = math.hypot(goal.x - start.x, goal.y - start.y)
+        if len(path) > 1:
+            metrics.path_efficiency = compute_path_efficiency(
+                metrics.path_length, start, goal)
 
     # Smoothness
     metrics.mean_curvature, metrics.max_curvature = compute_curvature(path)
     metrics.jerk_metric = compute_jerk(path)
 
-    # Localization accuracy
-    if ground_truth:
-        (metrics.mean_localization_error,
-         metrics.max_localization_error,
-         metrics.localization_rmse) = compute_localization_error(
-            path, ground_truth)
-        _, metrics.rpe_trans_rmse, _, metrics.rpe_rot_rmse = compute_relative_pose_error(
-            path, ground_truth, delta_steps=1)
-
+    # A missing or unusable comparison must not look like perfect localization.
+    if not ground_truth:
+        metrics.localization_status = "no_truth"
+        return metrics
+    try:
+        pairs = _aligned_pairs(path, ground_truth)
+    except ValueError as error:
+        metrics.localization_status = str(error)
+        return metrics
+    metrics.localization_pairs = sum(pair is not None for pair in pairs)
+    if not metrics.localization_pairs:
+        metrics.localization_status = "no_valid_pairs"
+        return metrics
+    metrics.localization_status = "paired" if metrics.localization_pairs == len(path) else "partial"
+    (metrics.mean_localization_error, metrics.max_localization_error,
+     metrics.localization_rmse) = _position_stats(pairs)
+    relative, metrics.rpe_intervals = _relative_stats(pairs, 1)
+    _, metrics.rpe_trans_rmse, _, metrics.rpe_rot_rmse = relative
     return metrics

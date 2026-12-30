@@ -103,11 +103,13 @@ class WaypointNavigatorNode(Node):
 
     def _pose_callback(self, msg):
         x, y, yaw, stamp = extract_pose_tuple(msg)
-        self.estimated_path.append(PoseStamped(x=x, y=y, yaw=yaw, stamp=stamp))
+        self.estimated_path.append(PoseStamped(x=x, y=y, yaw=yaw, stamp=stamp,
+                                                   frame_id=msg.header.frame_id))
 
     def _gt_callback(self, msg: Odometry):
         x, y, yaw, stamp = extract_pose_tuple(msg)
-        self.ground_truth_path.append(PoseStamped(x=x, y=y, yaw=yaw, stamp=stamp))
+        self.ground_truth_path.append(PoseStamped(x=x, y=y, yaw=yaw, stamp=stamp,
+                                                   frame_id=msg.header.frame_id))
 
     def load_waypoints(self) -> list[tuple[float, float, float]]:
         """Load waypoints from YAML file or use defaults."""
@@ -160,7 +162,7 @@ class WaypointNavigatorNode(Node):
             segment_path = self.estimated_path[segment_start_idx:]
             segment_gt = self.ground_truth_path[gt_start_idx:]
 
-            goal_pose = PoseStamped(x=x, y=y, yaw=yaw, stamp=0.0)
+            goal_pose = PoseStamped(x=x, y=y, yaw=yaw, stamp=0.0, frame_id=goal.header.frame_id)
             xy_tol = self.get_parameter('xy_tolerance').value
             yaw_tol = self.get_parameter('yaw_tolerance').value
             metrics = evaluate_navigation(
@@ -168,11 +170,15 @@ class WaypointNavigatorNode(Node):
 
             status = 'SUCCEEDED' if result == TaskResult.SUCCEEDED else \
                      'CANCELED' if result == TaskResult.CANCELED else 'FAILED'
+            efficiency = (f"{metrics.path_efficiency:.1%}" if metrics.path_efficiency is not None
+                          else "unavailable")
+            loc = (f"{metrics.localization_rmse:.4f}m" if metrics.localization_rmse is not None
+                   else f"unavailable ({metrics.localization_status})")
             self.get_logger().info(
                 f'  Result: {status} | '
                 f'Path: {metrics.path_length:.2f}m | '
-                f'Efficiency: {metrics.path_efficiency:.1%} | '
-                f'Loc RMSE: {metrics.localization_rmse:.4f}m | '
+                f'Efficiency: {efficiency} | '
+                f'Loc RMSE: {loc} | '
                 f'Time: {t_elapsed:.1f}s')
 
             results.append({
@@ -194,6 +200,10 @@ def main():
         results = node.run_mission()
 
         output_file = node.get_parameter('output_file').value
+        scored = [r for r in results if r['nav2_result'] == 'SUCCEEDED']
+        efficiencies = [r['path_efficiency'] for r in scored if r['path_efficiency'] is not None]
+        loc_errors = [r['localization_rmse_m'] for r in scored
+                      if r['localization_rmse_m'] is not None]
         report = {
             'pose_topic': node.pose_topic,
             'pose_source': node.pose_source_label,
@@ -205,19 +215,21 @@ def main():
             'total_path_length_m': round(
                 sum(r['path_length_m'] for r in results), 3),
             'mean_path_efficiency': round(
-                float(np.mean([r['path_efficiency'] for r in results])), 4),
+                float(np.mean(efficiencies)), 4) if efficiencies else None,
             'mean_localization_rmse_m': round(
-                float(np.mean([r['localization_rmse_m'] for r in results])), 4),
+                float(np.mean(loc_errors)), 4) if loc_errors else None,
+            'waypoints_with_localization': len(loc_errors),
             'waypoints': results,
         }
 
         Path(output_file).parent.mkdir(parents=True, exist_ok=True)
         with open(output_file, 'w') as f:
-            json.dump(report, f, indent=2)
+            json.dump(report, f, indent=2, allow_nan=False)
         node.get_logger().info(f'Benchmark saved to {output_file}')
+        efficiency = (f'{report["mean_path_efficiency"]:.1%}' if efficiencies else "unavailable")
         node.get_logger().info(
             f'Summary: {report["succeeded"]}/{report["total_waypoints"]} '
-            f'succeeded, mean efficiency {report["mean_path_efficiency"]:.1%}')
+            f'succeeded, mean efficiency {efficiency}')
 
     except KeyboardInterrupt:
         pass

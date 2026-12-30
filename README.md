@@ -6,6 +6,43 @@ the controller is Regulated Pure Pursuit.
 
 > **Evidence boundary:** This is a research simulation prototype, not a production-qualified or hardware-validated system. The earlier patrol table is [retained in Git history](https://github.com/youseefahmed794/ros2-amr-slam-navigation/blob/a2a4f3eadf8e0be43917740fe8c0a515194f7f42/README.md) for audit only. Its reference-frame, timestamp validity and provenance are not established for a reproducible AMCL trajectory benchmark; do not cite that table as validated navigation performance. The archived December single-goal run below reports an endpoint offset, not trajectory RMSE or a statistical success rate.
 
+## Offline localization checks
+
+Run from the package root with Python 3 and NumPy. Matplotlib enables plots.
+
+    python3 -m unittest discover -s test -p test_pose_alignment.py -v
+    python3 scripts/benchmark_navigation.py --results-dir /path/to/one/experiment
+
+Each estimate is compared at its **source timestamp**. Truth is either
+an exact sample or a linear interpolation in XY with shortest-arc yaw.
+The initial interpolation limit is a 100 ms bracket, chosen for this
+review and adjustable in the offline error functions. No extrapolation.
+Both streams need finite poses, strictly increasing nonnegative stamps,
+a common clock, a common reference frame and the same robot point.
+
+The live recorder passes through frame IDs. A map pose and odom truth
+produce `incompatible_frames` until the input data are independently
+registered. Matching labels alone do not establish registration. Offline
+arrays default to `common` only when the caller already aligned them.
+The code does not estimate a transform from the trajectory being scored.
+Nav2 task outcome stays separate from geometric goal checks. A goal in
+another frame has no geometric success, distance or efficiency score.
+
+- Inspect `localization_status`, `estimate_count`, `localization_pairs`
+  and `rpe_intervals` before comparing runs. Partial scores use only
+  paired estimates. Unavailable errors are JSON null, including when a
+  truth stream is missing. A single pair can score position alone.
+- Position RMSE is sample-weighted. Relative pose error compares the
+  two motions expressed in their respective initial body axes. The
+  default interval is one estimate step. Missing pairs break intervals.
+- The summary averages reported per-waypoint RMSE values over scored
+  successes. Keep older files in a separate directory. Legacy numeric
+  entries are counted under `legacy_count` for compatibility and may
+  contain unverified zeros. Running the summary cannot repair old logs.
+
+The tests use constructed trajectories. This change supplies no new
+Gazebo or physical robot measurements.
+
 ## Recorded validation
 
 Local validation on 2026-11-22:

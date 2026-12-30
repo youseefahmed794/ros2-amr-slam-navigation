@@ -36,9 +36,21 @@ def load_results(results_dir: Path) -> list[dict]:
     for f in sorted(results_dir.glob('*.json')):
         with open(f) as fh:
             data = json.load(fh)
+            if not isinstance(data, dict) or not isinstance(data.get('waypoints'), list):
+                continue
             data['_filename'] = f.name
             results.append(data)
     return results
+
+
+def _has_localization(waypoint):
+    value = waypoint.get("localization_rmse_m")
+    if "localization_status" in waypoint:
+        if waypoint["localization_status"] not in ("paired", "partial"):
+            return False
+        if waypoint.get("localization_pairs", 0) < 1:
+            return False
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
 def summarize_results(results: list[dict]) -> dict:
@@ -56,9 +68,9 @@ def summarize_results(results: list[dict]) -> dict:
     succeeded = [w for w in all_waypoints
                  if w.get('nav2_result') == 'SUCCEEDED']
     efficiencies = [w['path_efficiency'] for w in succeeded
-                    if 'path_efficiency' in w]
+                    if w.get('path_efficiency') is not None]
     loc_errors = [w['localization_rmse_m'] for w in succeeded
-                  if 'localization_rmse_m' in w]
+                  if _has_localization(w)]
     times = [w['wall_time_s'] for w in succeeded if 'wall_time_s' in w]
     path_lens = [w['path_length_m'] for w in succeeded
                  if 'path_length_m' in w]
@@ -70,15 +82,18 @@ def summarize_results(results: list[dict]) -> dict:
         'succeeded': len(succeeded),
         'success_rate': round(len(succeeded) / max(len(all_waypoints), 1), 4),
         'path_efficiency': {
-            'mean': round(float(np.mean(efficiencies)), 4) if efficiencies else 0,
-            'std': round(float(np.std(efficiencies)), 4) if efficiencies else 0,
-            'min': round(float(np.min(efficiencies)), 4) if efficiencies else 0,
-            'max': round(float(np.max(efficiencies)), 4) if efficiencies else 0,
+            'mean': round(float(np.mean(efficiencies)), 4) if efficiencies else None,
+            'std': round(float(np.std(efficiencies)), 4) if efficiencies else None,
+            'min': round(float(np.min(efficiencies)), 4) if efficiencies else None,
+            'max': round(float(np.max(efficiencies)), 4) if efficiencies else None,
         },
         'localization_rmse_m': {
-            'mean': round(float(np.mean(loc_errors)), 4) if loc_errors else 0,
-            'std': round(float(np.std(loc_errors)), 4) if loc_errors else 0,
-            'max': round(float(np.max(loc_errors)), 4) if loc_errors else 0,
+            'count': len(loc_errors),
+            'legacy_count': sum('localization_status' not in w and _has_localization(w)
+                                for w in succeeded),
+            'mean': round(float(np.mean(loc_errors)), 4) if loc_errors else None,
+            'std': round(float(np.std(loc_errors)), 4) if loc_errors else None,
+            'max': round(float(np.max(loc_errors)), 4) if loc_errors else None,
         },
         'navigation_time_s': {
             'mean': round(float(np.mean(times)), 2) if times else 0,
@@ -97,6 +112,8 @@ def plot_benchmark(summary: dict, waypoint_data: list[dict],
     if not HAS_MPL or not waypoint_data:
         return
 
+    if not any(w.get("nav2_result") == "SUCCEEDED" for w in waypoint_data):
+        return
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
     fig.suptitle('Navigation Benchmark Results', fontsize=16, fontweight='bold')
 
@@ -106,7 +123,8 @@ def plot_benchmark(summary: dict, waypoint_data: list[dict],
     # 1. Path efficiency per waypoint
     ax = axes[0, 0]
     indices = range(len(succeeded))
-    efficiencies = [w['path_efficiency'] for w in succeeded]
+    efficiencies = [w['path_efficiency'] if w.get('path_efficiency') is not None
+                    else np.nan for w in succeeded]
     colors = ['#2ecc71' if e > 0.7 else '#f39c12' if e > 0.4 else '#e74c3c'
               for e in efficiencies]
     ax.bar(indices, efficiencies, color=colors, alpha=0.8)
@@ -114,22 +132,28 @@ def plot_benchmark(summary: dict, waypoint_data: list[dict],
     ax.set_ylabel('Path Efficiency')
     ax.set_title('Path Efficiency per Waypoint')
     ax.set_ylim(0, 1.05)
-    ax.axhline(y=float(np.mean(efficiencies)), color='#3498db',
-               linestyle='--', label=f'Mean: {np.mean(efficiencies):.2%}')
-    ax.legend()
+    valid_efficiencies = [v for v in efficiencies if math.isfinite(v)]
+    if valid_efficiencies:
+        mean = np.mean(valid_efficiencies)
+        ax.axhline(y=float(mean), color='#3498db', linestyle='--', label=f'Mean: {mean:.2%}')
+        ax.legend()
+    else:
+        ax.text(0.5, 0.5, 'Efficiency unavailable', ha='center', va='center')
 
     # 2. Localization RMSE
     ax = axes[0, 1]
-    rmses = [w['localization_rmse_m'] for w in succeeded]
-    ax.plot(range(len(rmses)), rmses, 'o-', color='#9b59b6',
-            markersize=6, linewidth=2)
-    ax.fill_between(range(len(rmses)), rmses, alpha=0.2, color='#9b59b6')
-    ax.set_xlabel('Waypoint Index')
+    rmses = [w['localization_rmse_m'] if _has_localization(w) else np.nan for w in succeeded]
+    valid = [v for v in rmses if math.isfinite(v)]
+    if valid:
+        ax.plot(range(len(rmses)), rmses, 'o-', color='#9b59b6', markersize=6, linewidth=2)
+        ax.axhline(y=float(np.mean(valid)), color='#e74c3c', linestyle='--',
+                   label=f'Mean: {np.mean(valid):.4f}m')
+        ax.legend()
+    else:
+        ax.text(0.5, 0.5, 'No paired measurements', ha='center', va='center')
+    ax.set_xlabel('Successful waypoint index')
     ax.set_ylabel('Localization RMSE (m)')
-    ax.set_title('Localization Accuracy')
-    ax.axhline(y=float(np.mean(rmses)), color='#e74c3c', linestyle='--',
-               label=f'Mean: {np.mean(rmses):.4f}m')
-    ax.legend()
+    ax.set_title(f'Localization ({len(valid)}/{len(rmses)} scored)')
 
     # 3. Navigation time
     ax = axes[1, 0]
@@ -142,7 +166,8 @@ def plot_benchmark(summary: dict, waypoint_data: list[dict],
     # 4. Path length vs optimal
     ax = axes[1, 1]
     actual = [w['path_length_m'] for w in succeeded]
-    optimal = [w['optimal_distance_m'] for w in succeeded]
+    optimal = [w['optimal_distance_m'] if w.get('optimal_distance_m') is not None
+               else np.nan for w in succeeded]
     x = np.arange(len(actual))
     width = 0.35
     ax.bar(x - width / 2, optimal, width, label='Optimal', color='#2ecc71',
@@ -181,6 +206,9 @@ def main():
         return
 
     summary = summarize_results(results)
+    if not summary:
+        print('No waypoint records')
+        return
 
     # Collect all waypoint data for plotting
     all_waypoints = []
@@ -190,12 +218,13 @@ def main():
     # Save summary
     summary_path = output_dir / 'benchmark_summary.json'
     with open(summary_path, 'w') as f:
-        json.dump(summary, f, indent=2)
+        json.dump(summary, f, indent=2, allow_nan=False)
     print(f'Summary saved to {summary_path}')
 
     # Generate plots
     plot_benchmark(summary, all_waypoints, output_dir)
-    print(f'Plots saved to {output_dir}')
+    if HAS_MPL and summary['succeeded']:
+        print(f'Plots saved to {output_dir}')
 
     # Print summary
     print(f'\n{"═" * 50}')
@@ -204,10 +233,18 @@ def main():
     print(f'Trials:          {summary["total_trials"]}')
     print(f'Waypoints:       {summary["total_waypoints"]}')
     print(f'Success rate:    {summary["success_rate"]:.1%}')
-    print(f'Path efficiency: {summary["path_efficiency"]["mean"]:.1%} '
-          f'± {summary["path_efficiency"]["std"]:.1%}')
-    print(f'Loc RMSE:        {summary["localization_rmse_m"]["mean"]:.4f}m '
-          f'(max {summary["localization_rmse_m"]["max"]:.4f}m)')
+    efficiency = summary["path_efficiency"]
+    if efficiency["mean"] is None:
+        print("Path efficiency unavailable")
+    else:
+        print(f'Path efficiency: {efficiency["mean"]:.1%} ± {efficiency["std"]:.1%}')
+    loc = summary["localization_rmse_m"]
+    if loc["legacy_count"]:
+        print(f'Warning: {loc["legacy_count"]} scores lack timestamp-pairing metadata')
+    if loc["count"]:
+        print(f'Loc RMSE:        {loc["mean"]:.4f}m (max {loc["max"]:.4f}m, n={loc["count"]})')
+    else:
+        print('Loc RMSE unavailable')
     print(f'Total distance:  {summary["path_length_m"]["total"]:.1f}m')
     print(f'Total time:      {summary["navigation_time_s"]["total"]:.1f}s')
 
