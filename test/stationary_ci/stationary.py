@@ -161,7 +161,8 @@ def observe(out):
                     for n,types in get_action_names_and_types(node)),
                 "no_nonzero_cmd_vel_observed":not nonzero[0],
             }
-            report.update(checks=ready,lifecycle=states.copy(),ground_truth_samples=gt[3] if gt else 0,
+            report.update(checks={key: bool(value) for key, value in ready.items()},
+                lifecycle=states.copy(),ground_truth_samples=gt[3] if gt else 0,
                 max_stationary_drift_m=gt[2] if gt else None,clock_advance_s=clock[1]-clock[0] if clock else None)
             if nonzero[0] or (gt and gt[2]>MAX_STATIONARY_DRIFT_M):break
             if all(ready.values()):
