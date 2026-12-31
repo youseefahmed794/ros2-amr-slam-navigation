@@ -44,3 +44,48 @@ See [docs/RUNTIME_VALIDATION.md](RUNTIME_VALIDATION.md) for the exact `straight`
 - Full-trajectory RMSE, general dynamic obstacle avoidance, or recovery robustness.
 - Startup reliability guarantees across arbitrary host loads or cold caches.
 - Production readiness.
+
+## 6. Read-only audit of the original three endpoint records
+
+The following check reads the four files in
+[`runtime_validation_2026_11_22/`](runtime_validation_2026_11_22/) and prints an
+audit to standard output. No ROS installation, Gazebo instance, control
+messages, robot, or hardware is used.
+
+```bash
+python3 -B scripts/audit_archived_endpoints.py
+python3 -B -m unittest discover -s test -p 'test_archived_endpoints.py' -v
+```
+
+The script verifies the frozen SHA-256 hashes, one unique summary row for each
+of the three observations, the recorded terminal status and pre-goal readiness
+fields, and agreement between the saved endpoint and observation records.
+It then independently recomputes the position error, wrapped absolute yaw
+error and planar displacement from the saved poses with an absolute tolerance
+of `1e-12`. Its results are **the original endpoint arithmetic**, not a new
+simulation.
+
+| Archived case | Position error (m) | Yaw error (rad) |
+| --- | ---: | ---: |
+| straight | 0.19388 | 0.00071 |
+| positive_turn | 0.18854 | 0.08117 |
+| negative_turn | 0.19172 | 0.14610 |
+
+The source baseline recorded in the archive is
+[`a2a4f3e`](https://github.com/youseefahmed794/ros2-amr-slam-navigation/commit/a2a4f3eadf8e0be43917740fe8c0a515194f7f42);
+the summary also lists six changed source files. This is not a proof that the
+published baseline commit alone recreates those runs. The archive does not
+establish independent coordinate-frame alignment, timestamp pairing or complete
+trajectory data. Three distinct recorded endpoints are not a statistical
+success rate, obstacle-avoidance benchmark, localization RMSE, or hardware
+validation.
+
+The separate [December simulation video release](https://github.com/youseefahmed794/ros2-amr-slam-navigation/releases/tag/demo-cloud-simulation-2026-12)
+identifies a different source snapshot
+[`924bbad`](https://github.com/youseefahmed794/ros2-amr-slam-navigation/tree/924bbadf205c5a2c0dcde3cb5211ed55833707f0)
+and reports a single-run 0.113 m goal offset. The three-case arithmetic above
+does **not** reproduce that separate video metric. The original video and
+archive are unchanged by this audit.
+
+This new audit complements, rather than replaces, the runtime-validation guide
+and its retained development attempts.
