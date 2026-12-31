@@ -37,7 +37,7 @@ jobs:
       ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
       ROS_STATIC_PEERS: ''
       GZ_IP: '127.0.0.1'
-      GZ_PARTITION: warehouse-ab-${{ github.run_id }}-${{ matrix.condition }}-${{ matrix.rep }}
+      GZ_PARTITION: warehouse-stationary-ci-ab-${{ github.run_id }}-${{ matrix.condition }}-${{ matrix.rep }}
       NAV_DIAGNOSTIC_QUIET_S: '${{ matrix.delay }}'
       PYTHONDONTWRITEBYTECODE: '1'
       OMP_NUM_THREADS: '2'
