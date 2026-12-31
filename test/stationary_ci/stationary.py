@@ -66,10 +66,12 @@ class LifecycleTimeline:
 
 LIFECYCLE_POLL_PERIOD_NS=500_000_000  # at most two requests/s per node
 LIFECYCLE_STATE_MAX_AGE_NS=1_000_000_000  # conservative request-age, no stale active relabel
+NAVIGATION_STARTUP_QUIET_NS=8_000_000_000
+NAVIGATION_STARTUP_QUIET_NODES=("planner_server","controller_server","bt_navigator")
 
 class BoundedLifecyclePoller:
     """Read-only GetState cadence; no catch-up bursts or overlapping requests."""
-    def __init__(self,clients,request_factory,timeline,clock=None):
+    def __init__(self,clients,request_factory,timeline,clock=None,defer_ns_by_node=None):
         self.clients=clients;self.request_factory=request_factory;self.timeline=timeline
         self.clock=clock or time.monotonic_ns
         self.next_due={n:None for n in clients}
@@ -77,6 +79,11 @@ class BoundedLifecyclePoller:
         self.last={}
         self.last_clock=None
         self.request_count=dict.fromkeys(clients,0)
+        self.started_ns=None
+        self.first_request_elapsed_ns=dict.fromkeys(clients,None)
+        self.defer_ns_by_node=dict(defer_ns_by_node or {})
+        if any(n not in clients or type(v) is not int or v<0 for n,v in self.defer_ns_by_node.items()):
+            raise ValueError("invalid lifecycle poll startup deferral")
 
     def now(self):
         t=self.clock()
@@ -91,6 +98,8 @@ class BoundedLifecyclePoller:
                 if 0<=now_ns-r["request_ns"]<=LIFECYCLE_STATE_MAX_AGE_NS}
 
     def step(self):
+        if self.started_ns is None:
+            self.started_ns=self.now()
         for n,c in self.clients.items():
             now=self.now()
             pending=self.pending.get(n)
@@ -103,10 +112,16 @@ class BoundedLifecyclePoller:
                 del self.pending[n]
             # Service absence does not create requests or advance the cadence.
             # One slow pending future stays pending; never issue overlap/retry.
+            # A fixed quiet window defers observer requests, not readiness predicates.
+            # Localisation clients retain their original cadence so the prior gate is unchanged.
+            if now-self.started_ns<self.defer_ns_by_node.get(n,0):
+                continue
             if n not in self.pending and (self.next_due[n] is None or now>=self.next_due[n]) and c.service_is_ready():
                 sent=self.now()
                 self.next_due[n]=sent+LIFECYCLE_POLL_PERIOD_NS
                 self.request_count[n]+=1
+                if self.first_request_elapsed_ns[n] is None:
+                    self.first_request_elapsed_ns[n]=sent-self.started_ns
                 self.timeline.request(n)
                 future=c.call_async(self.request_factory())
                 self.pending[n]={"future":future,"request_ns":sent}
@@ -119,6 +134,8 @@ class BoundedLifecyclePoller:
                 "state_max_request_age_ns":LIFECYCLE_STATE_MAX_AGE_NS,
                 "max_pending_per_node":1,"no_catchup_or_retry":True,
                 "requests":self.request_count.copy(),
+                "startup_deferral_ns":self.defer_ns_by_node.copy(),
+                "first_request_elapsed_ns":self.first_request_elapsed_ns.copy(),
                 "pending_age_ns":{n:t-r["request_ns"] for n,r in self.pending.items()},
                 "last_responses":{n:{**r,"request_age_ns":t-r["request_ns"],
                                      "current":n in current} for n,r in self.last.items()},
@@ -837,7 +854,8 @@ def observe(out):
         node.create_subscription(Twist,"/cmd_vel",twist_cb,qos)
         tf=Buffer();listener=TransformListener(tf,node)
         clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in EXPECTED_NODES}
-        lifecycle_poller=BoundedLifecyclePoller(clients,GetState.Request,lifecycle_timeline)
+        lifecycle_poller=BoundedLifecyclePoller(clients,GetState.Request,lifecycle_timeline,
+            defer_ns_by_node={n:NAVIGATION_STARTUP_QUIET_NS for n in NAVIGATION_STARTUP_QUIET_NODES})
         states={};deadline=time.monotonic()+RUN_SECONDS-5;stable_since=None
         while time.monotonic()<deadline:
             rclpy.spin_once(node,timeout_sec=.1)
