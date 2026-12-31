@@ -11,7 +11,8 @@ pytest test/ -v
 
 - **Recorded 2026-12-09:** 32 passed in 22.17 s across all 6 test modules (`test_benchmarks.py`, `test_config.py`, `test_robot_support.py`, `test_runtime_processes.py`, `test_runtime_validation.py`, `test_waypoint_logic.py`).
 - **Recorded 2026-12-31 (merged main):** [GitHub Actions run 52986341086](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/52986341086), commit `eff1e3fd2a4b72fff9c2996d3e740a1ba157c33e`: 45 standalone pytest tests passed, `colcon build` succeeded, all 6 CTest targets passed, and `colcon test-result` reported 39 entries, 0 errors/failures/skips. Counts overlap and are not independent totals.
-- GitHub Actions CI runs the offline pytest suite, `colcon build --symlink-install`, and `colcon test`; it does not launch Gazebo or RViz. Archived endpoint tests reproduce saved numerical evidence only.
+- **Latest merged main (2026-12-31):** [run 53011693300](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53011693300) at `e02ff07e3f02c97d36f62d73e12d4abb44d4c5d7`: 95 pytest tests, successful colcon build, six CTest targets, 39 colcon-reported entries with zero errors/failures/skips. These counts overlap.
+- The ordinary GitHub Actions CI runs pytest, colcon build and colcon test without launching Gazebo/RViz. The separate [stationary diagnostic workflow](../test/stationary_ci/README.md) does launch isolated headless Gazebo with all ROS-to-Gazebo actuation channels removed. Both exact pre-merge PR18 stationary trials [passed](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53010519127); no navigation goal or hardware run occurred. Archived endpoint tests reproduce saved numerical evidence only.
 
 ## 2. Build and Plan-Only CLI Check
 
