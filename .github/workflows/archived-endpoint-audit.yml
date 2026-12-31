@@ -1,0 +1,32 @@
+name: Read-only archived Nav2 endpoint evidence audit
+
+'on':
+  pull_request:
+    branches: [main, fix/nav2-validation-polish-2026-12]
+    paths:
+      - '.github/workflows/archived-endpoint-audit.yml'
+      - 'scripts/audit_archived_endpoints.py'
+      - 'test/test_archived_endpoints.py'
+      - 'docs/runtime_validation_2026_11_22/**'
+
+permissions:
+  contents: read
+
+jobs:
+  arithmetic-audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out exact PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify archived arithmetic without ROS
+        run: python3.12 -B scripts/audit_archived_endpoints.py
+      - name: Exercise regression and tamper rejection tests
+        run: python3.12 -B -m unittest discover -s test -p 'test_archived_endpoints.py' -v
+      - name: Verify repository remained unchanged
+        run: git diff --exit-code
