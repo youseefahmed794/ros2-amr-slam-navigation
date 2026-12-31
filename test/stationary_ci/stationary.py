@@ -22,6 +22,20 @@ def planning_enabled():
         raise RuntimeError("planning diagnostic restricted to disposable GitHub CI")
     return flag=="1"
 
+def guard_readiness_enabled():
+    flag=os.environ.get("WAREHOUSE_GUARD_READINESS","0")
+    if flag not in ("0","1"):raise RuntimeError("invalid guard-readiness flag")
+    if flag=="1" and (os.environ.get("GITHUB_ACTIONS")!="true" or planning_enabled()):
+        raise RuntimeError("guard-readiness requires isolated CI with planning disabled")
+    return flag=="1"
+
+def actual_observer_enabled():
+    flag=os.environ.get("WAREHOUSE_OBSERVER_NO_GOAL","0")
+    if flag not in ("0","1"):raise RuntimeError("invalid actual-observer flag")
+    if flag=="1" and not guard_readiness_enabled():
+        raise RuntimeError("actual observer requires the isolated guard experiment")
+    return flag=="1"
+
 def strip_motion_bridge(path):
     """Mutate staged disposable copy only. Refuse unknown direction/topic."""
     import yaml
@@ -120,7 +134,8 @@ class BoundedLifecyclePoller:
             if pending is not None and pending["future"].done():
                 response=pending["future"].result()
                 state=response.current_state.label if response else "unknown"
-                self.last[n]={"state":state,"request_ns":pending["request_ns"],
+                self.last[n]={"state":state,"state_id":getattr(response.current_state,"id",None) if response else None,
+                              "request_ns":pending["request_ns"],
                               "processed_ns":now}
                 self.timeline.response(n,state)
                 del self.pending[n]
@@ -819,7 +834,7 @@ def observe(out):
     from rclpy.qos import QoSProfile,ReliabilityPolicy,DurabilityPolicy
     from rclpy.action.graph import get_action_names_and_types
     from rosgraph_msgs.msg import Clock
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import LaserScan,Imu
     from nav_msgs.msg import Odometry,OccupancyGrid
     from nav2_msgs.msg import ParticleCloud
     from geometry_msgs.msg import PoseWithCovarianceStamped,Twist
@@ -827,7 +842,17 @@ def observe(out):
     from std_srvs.srv import Empty
     from tf2_ros import Buffer,TransformListener
     verify_prior_environment()
-    plan_probe=None
+    plan_probe=None;guard_probe=None
+    polled_nodes=EXPECTED_NODES
+    if guard_readiness_enabled():
+        from ament_index_python.packages import get_package_share_directory
+        from amr_slam_navigation.runtime_guard_contract import LIFECYCLE
+        from guard_readiness_probe import GuardReadinessProbe,valid_pose
+        from rclpy.action.graph import get_action_server_names_and_types_by_node
+        bridge_path=Path(get_package_share_directory("amr_slam_navigation"))/"config/gazebo_bridge.yaml"
+        verify_bridge(bridge_path)
+        guard_probe=GuardReadinessProbe()
+        polled_nodes=set(LIFECYCLE)
     if planning_enabled():
         from ament_index_python.packages import get_package_share_directory
         verify_bridge(Path(get_package_share_directory("amr_slam_navigation"))/"config/gazebo_bridge.yaml")
@@ -836,14 +861,14 @@ def observe(out):
         from rclpy.action.graph import get_action_server_names_and_types_by_node
         from nav2_msgs.action import ComputePathToPose
         plan_probe=PlanningProbe()
-    report={"mode":"actual_stationary_gazebo_planning_only" if plan_probe is not None else "actual_stationary_gazebo_readiness_no_goal","passed":False,
+    report={"mode":"actual_stationary_guard_readiness" if guard_probe is not None else ("actual_stationary_gazebo_planning_only" if plan_probe is not None else "actual_stationary_gazebo_readiness_no_goal"),"passed":False,
             "thresholds":{"max_stationary_drift_m":MAX_STATIONARY_DRIFT_M,"wall_seconds":RUN_SECONDS}}
     node=None
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
     particle_diagnostic=ParticleCloudDiagnostic()
     positive_prior=PositivePriorExperiment()
     freshness=StationaryFreshnessExperiment(phase_guard=True)
-    lifecycle_timeline=LifecycleTimeline(EXPECTED_NODES)
+    lifecycle_timeline=LifecycleTimeline(polled_nodes)
     lifecycle_poller=None
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
@@ -855,21 +880,27 @@ def observe(out):
         nonzero=[False];map_snapshot=[None]
         def clock_cb(m):
             positive_prior.clock_seen(m)
+            if guard_probe:guard_probe.clock_seen(m)
             t=m.clock.sec+m.clock.nanosec/1e9
             if not clock:clock.extend([t,t])
             else:clock[1]=t
         def gt_cb(m):
+            if guard_probe:
+                speed=(m.twist.twist.linear.x,m.twist.twist.linear.y,m.twist.twist.angular.z)
+                guard_probe.sample("ground_truth",m.header,valid_pose(m.pose.pose) and all(math.isfinite(v) for v in speed))
             p=m.pose.pose.position
             if not all(math.isfinite(v) for v in (p.x,p.y,p.z)):return
             if not gt:gt.extend([p.x,p.y,0.,0])
             gt[2]=max(gt[2],math.hypot(p.x-gt[0],p.y-gt[1]));gt[3]+=1
         def scan_cb(m):
             valid["scan"]=bool(m.ranges and any(math.isfinite(v) and m.range_min<=v<=m.range_max for v in m.ranges))
+            if guard_probe:guard_probe.sample("scan",m.header,valid["scan"])
             positive_prior.scan_seen(m,valid["scan"])
             freshness.scan_seen(m,valid["scan"])
         def odom_cb(m):
             p=m.pose.pose.position
             valid["wheel_odom"]=all(math.isfinite(v) for v in (p.x,p.y,p.z))
+            if guard_probe:guard_probe.sample("wheel_odom",m.header,valid_pose(m.pose.pose))
         def amcl_cb(m):
             amcl_live.observe(m)
             particle_diagnostic.observe_pose(m)
@@ -878,6 +909,7 @@ def observe(out):
                 all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
                 abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001 and
                 min(c[0],c[7],c[35])>=0)
+            if guard_probe:guard_probe.amcl_seen(m)
             positive_prior.pose_seen(m,valid["amcl"])
             freshness.pose_seen(m,valid["amcl"])
         def map_cb(m):
@@ -899,11 +931,13 @@ def observe(out):
         node.create_subscription(PoseWithCovarianceStamped,"/amcl_pose",amcl_latched.observe,mapq)
         node.create_subscription(OccupancyGrid,"/map",map_cb,mapq)
         node.create_subscription(Twist,"/cmd_vel",twist_cb,qos)
+        if guard_probe:node.create_subscription(Imu,"/imu/data",guard_probe.imu_seen,qos)
         tf=Buffer();listener=TransformListener(tf,node)
-        clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in EXPECTED_NODES}
+        clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in (sorted(polled_nodes) if guard_probe else polled_nodes)}
+        quiet_nodes=(polled_nodes-{"map_server","amcl"}) if guard_probe else NAVIGATION_STARTUP_QUIET_NODES
         lifecycle_poller=BoundedLifecyclePoller(clients,GetState.Request,lifecycle_timeline,
             defer_ns_by_node={n:navigation_startup_deferral_ns(os.environ.get("NAV_DIAGNOSTIC_QUIET_S","8"))
-                              for n in NAVIGATION_STARTUP_QUIET_NODES})
+                              for n in quiet_nodes})
         states={};deadline=time.monotonic()+RUN_SECONDS-5;stable_since=None
         while time.monotonic()<deadline:
             rclpy.spin_once(node,timeout_sec=.1)
@@ -944,7 +978,7 @@ def observe(out):
             else:stable_since=None
             if freshness.phase!="startup":
                 fresh_tf=False
-                if (freshness.phase in ("passive","request_ready","between","await_epoch") or (plan_probe is not None and freshness.completed)) and positive_prior.scan_ns is not None and positive_prior.scan_frame:
+                if (freshness.phase in ("passive","request_ready","between","await_epoch") or ((plan_probe is not None or guard_probe is not None) and freshness.completed)) and positive_prior.scan_ns is not None and positive_prior.scan_frame:
                     try:
                         scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
                         fresh_tf=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
@@ -953,6 +987,13 @@ def observe(out):
                     positive_prior.fresh(time.monotonic_ns()),fresh_tf,ready)
                 if freshness.phase=="failed":break
                 if freshness.completed:
+                    if guard_probe is not None:
+                        now=time.monotonic_ns()
+                        guard_probe.step(node,get_action_server_names_and_types_by_node,lifecycle_poller,ready,
+                            positive_prior.fresh(now) and fresh_tf,freshness.fresh(positive_prior.clock_ns,now),
+                            lambda:verify_bridge(bridge_path),now)
+                        if guard_probe.phase in ("done","failed"):break
+                        continue
                     if plan_probe is None:break
                     start_xy=None
                     try:
@@ -982,7 +1023,8 @@ def observe(out):
         report["lifecycle_timeline"]=lifecycle_timeline.report()
         report["bounded_lifecycle_polling"]=lifecycle_poller.report() if lifecycle_poller else {"unavailable":True}
         report["planning_only_experiment"]=plan_probe.report if plan_probe is not None else {"enabled":False}
-        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed and (plan_probe is None or plan_probe.report["passed"]))
+        report["guard_readiness_experiment"]=guard_probe.report if guard_probe is not None else {"enabled":False}
+        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed and (plan_probe is None or plan_probe.report["passed"]) and (guard_probe is None or guard_probe.report["passed"]))
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -992,6 +1034,8 @@ def observe(out):
 def run(out):
     verify_prior_environment()
     planning_enabled()
+    guard_readiness_enabled()
+    actual_observer=actual_observer_enabled()
     from ament_index_python.packages import get_package_share_directory
     share=Path(get_package_share_directory("amr_slam_navigation"))
     verify_bridge(share/"config/gazebo_bridge.yaml")
@@ -1005,7 +1049,7 @@ def run(out):
     try:
         initial=resources();report["resources"].append(initial)
         if not enough(initial):raise RuntimeError("resource gate")
-        with (out/"launch.log").open("w") as launchlog,(out/"observer.log").open("w") as observerlog:
+        with (out/"launch.log").open("w") as launchlog,(out/"observer.log").open("w") as observerlog,(out/"actual_runtime_observer.log").open("w") as actuallog:
             launch=subprocess.Popen(["xvfb-run","-a","-s","-screen 0 1280x720x24",
                 "ros2","launch","amr_slam_navigation","navigation.launch.py","gui:=false","rviz:=false"],
                 env={**os.environ,"LIBGL_ALWAYS_SOFTWARE":"1"},stdout=launchlog,stderr=subprocess.STDOUT,start_new_session=True)
@@ -1013,8 +1057,13 @@ def run(out):
             worker=subprocess.Popen([sys.executable,"-B",__file__,"--observe",str(out/"observation.json")],
                 stdout=observerlog,stderr=subprocess.STDOUT,start_new_session=True)
             processes.append(worker)
+            actual=None
+            if actual_observer:
+                actual=subprocess.Popen([sys.executable,"-B",__file__,"--actual-observer",
+                    str(out/"actual_runtime_observer.json")],stdout=actuallog,stderr=subprocess.STDOUT,start_new_session=True)
+                processes.append(actual)
             deadline=time.monotonic()+RUN_SECONDS
-            while worker.poll() is None:
+            while worker.poll() is None or (actual is not None and actual.poll() is None):
                 if launch.poll() is not None:raise RuntimeError("launch exited early")
                 if time.monotonic()>=deadline:raise RuntimeError("stationary wall deadline")
                 r=resources([p.pid for p in processes]);report["resources"].append(r)
@@ -1022,6 +1071,16 @@ def run(out):
                 time.sleep(2)
             report["observer_exit_code"]=worker.returncode
             report["passed"]=worker.returncode==0 and json.loads((out/"observation.json").read_text())["passed"]
+            if actual is not None:
+                report["actual_observer_exit_code"]=actual.returncode
+                evidence_path=out/"actual_runtime_observer.json"
+                actual_report=json.loads(evidence_path.read_text()) if evidence_path.is_file() else {}
+                report["actual_observer_passed"]=bool(actual.returncode==0
+                    and actual_report.get("passive_snapshot_passed") is True
+                    and actual_report.get("action_clients_created")==0
+                    and actual_report.get("no_navigation_goal_sent") is True
+                    and actual_report.get("readiness_all_checks_passed") is False)
+                report["passed"]=report["passed"] and report["actual_observer_passed"]
     except Exception as exc:
         report["error"]=str(exc)
     finally:
@@ -1042,9 +1101,18 @@ def main():
     g=p.add_mutually_exclusive_group(required=True)
     g.add_argument("--strip-bridge",type=Path);g.add_argument("--observe",type=Path);g.add_argument("--run",type=Path)
     g.add_argument("--stage-positive-prior",type=Path)
+    g.add_argument("--actual-observer",type=Path)
     a=p.parse_args()
     if a.strip_bridge:print(json.dumps(strip_motion_bridge(a.strip_bridge)));return 0
     if a.stage_positive_prior:print(json.dumps(stage_positive_prior(a.stage_positive_prior)));return 0
+    if a.actual_observer:
+        if not actual_observer_enabled():raise RuntimeError("actual observer flag required")
+        verify_prior_environment()
+        from amr_slam_navigation.runtime_validation import make_plan
+        from amr_slam_navigation.runtime_observer import probe
+        plan=make_plan("straight",int(os.environ["ROS_DOMAIN_ID"]),os.environ["GZ_PARTITION"],
+                       startup_seconds=RUN_SECONDS-6,goal_timeout=1.0)
+        return 0 if probe(a.actual_observer,plan,readiness_only=True) else 1
     if a.observe:return observe(a.observe)
     def terminate(signum,frame):raise KeyboardInterrupt("stationary runner interrupted")
     signal.signal(signal.SIGTERM,terminate)

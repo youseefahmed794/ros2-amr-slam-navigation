@@ -1,0 +1,41 @@
+name: Warehouse Native Message Contracts
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'amr_slam_navigation/runtime_guard*.py'
+      - 'test/test_runtime_guard_native.py'
+      - '.github/workflows/warehouse-native-messages.yml'
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.head_ref == 'review/warehouse-observer-guard-integration-20261231' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    container:
+      image: ros:jazzy-ros-base
+    env:
+      REQUIRE_RUNTIME_NATIVE: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      ROS_STATIC_PEERS: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exact revision and official Jazzy native type dependencies
+        shell: bash
+        run: |
+          set -eo pipefail
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          timeout --signal=TERM --kill-after=5s 180s bash -c 'apt-get update && apt-get install -y --no-install-recommends ros-jazzy-nav2-msgs ros-jazzy-action-msgs ros-jazzy-lifecycle-msgs ros-jazzy-geometry-msgs ros-jazzy-nav-msgs ros-jazzy-sensor-msgs ros-jazzy-rosgraph-msgs'
+          dpkg-query -W | grep -E '^ros-jazzy-(rclpy|nav2-msgs|action-msgs|geometry-msgs|nav-msgs|sensor-msgs|lifecycle-msgs|rosgraph-msgs)' | sort
+          rm -rf /var/lib/apt/lists/*
+      - name: Serialize actual generated messages and exercise adapters without a ROS node
+        shell: bash
+        run: |
+          set -eo pipefail
+          source /opt/ros/jazzy/setup.bash
+          python3 -B -m unittest discover -s test -p 'test_runtime_guard_native.py' -v
