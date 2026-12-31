@@ -63,6 +63,23 @@ class Tests(unittest.TestCase):
         step(p,n,z);self.assertFalse(p.report["last_snapshot"]["checks"]["endpoint_attributed"])
         p,n,z=setup();step(p,n,z,pose=False)
         self.assertEqual(p.report["blocker"],"original_stationary_freshness_gate_lost")
+    def test_amcl_predicate_boundary_preserves_rejections(self):
+        def msg():
+            return S(header=S(frame_id="map",stamp=S(sec=5,nanosec=0)),
+                     pose=S(pose=S(position=S(x=1.,y=0.,z=0.),orientation=S(x=0.,y=0.,z=0.,w=1.)),
+                            covariance=[.01]*36))
+        a=msg();p=m.GuardReadinessProbe();p.amcl_seen(a,NOW)
+        self.assertIn("amcl_pose",p.witness.streams)
+        for failure in ("negative","nan","frame","quaternion","shape"):
+            a=msg()
+            if failure=="negative":a.pose.covariance[0]=-.01
+            if failure=="nan":a.pose.covariance[7]=float("nan")
+            if failure=="frame":a.header.frame_id="odom"
+            if failure=="quaternion":a.pose.pose.orientation.w=0.
+            if failure=="shape":a.pose.covariance=[]
+            p=m.GuardReadinessProbe();p.amcl_seen(a,NOW)
+            self.assertIn("amcl_pose",p.witness.stream_faults)
+            self.assertNotIn("amcl_pose",p.witness.streams)
     def test_no_planning_flag_and_ci_only(self):
         with patch.dict(os.environ,{"WAREHOUSE_GUARD_READINESS":"1"},clear=True):
             with self.assertRaises(RuntimeError):stationary.guard_readiness_enabled()

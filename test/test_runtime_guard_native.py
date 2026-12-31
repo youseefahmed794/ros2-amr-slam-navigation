@@ -5,6 +5,8 @@ are unavailable. This never initializes rclpy, sends a goal, or starts Gazebo.
 """
 import os
 import unittest
+import importlib.util
+from pathlib import Path
 from amr_slam_navigation.runtime_guard_adapter import (
     Witness, source_ns, goal_id, matched_ack, matched_result,
 )
@@ -79,6 +81,35 @@ class NativeContracts(unittest.TestCase):
             w.sample(name,source_ns(restored.header),SECOND,True)
         self.assertEqual(len(w.streams),5)
         self.assertEqual(len(self.roundtrip(self.PoseWithCovarianceStamped()).pose.covariance),36)
+    def test_native_amcl_covariance_predicate_exact_boundary(self):
+        import numpy
+        path=Path(__file__).parent/"stationary_ci"/"guard_readiness_probe.py"
+        spec=importlib.util.spec_from_file_location("native_amcl_guard_probe",path)
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        msg=self.PoseWithCovarianceStamped()
+        msg.header.frame_id="map";msg.header.stamp=self.time(5*SECOND)
+        msg.pose.pose.orientation.w=1.
+        msg.pose.covariance=[.01]*36
+        restored=self.roundtrip(msg)
+        original=module.stationary_amcl_predicate(restored)
+        print("AMCL_PREDICATE_NATIVE",type(restored.pose.covariance).__name__,type(original).__name__,bool(original))
+        self.assertIsInstance(original,numpy.bool_)
+        self.assertTrue(bool(original))
+        old=Witness();old.sample("amcl_pose",source_ns(restored.header),SECOND,original)
+        self.assertIn("amcl_pose",old.stream_faults)
+        self.assertNotIn("amcl_pose",old.streams)
+        probe=module.GuardReadinessProbe();probe.amcl_seen(restored,SECOND)
+        self.assertNotIn("amcl_pose",probe.witness.stream_faults)
+        self.assertEqual(probe.witness.streams["amcl_pose"].source,5*SECOND)
+        for failure in ("negative","nan","wrong_frame","bad_quaternion"):
+            m=self.roundtrip(msg)
+            if failure=="negative":m.pose.covariance[0]=-.01
+            if failure=="nan":m.pose.covariance[7]=float("nan")
+            if failure=="wrong_frame":m.header.frame_id="odom"
+            if failure=="bad_quaternion":m.pose.pose.orientation.w=0.
+            fresh_probe=module.GuardReadinessProbe();fresh_probe.amcl_seen(self.roundtrip(m),SECOND)
+            self.assertIn("amcl_pose",fresh_probe.witness.stream_faults)
+            self.assertNotIn("amcl_pose",fresh_probe.witness.streams)
     def test_native_lifecycle_response(self):
         w=Witness();active=self.roundtrip(self.GetState.Response(
             current_state=self.State(id=self.State.PRIMARY_STATE_ACTIVE,label="active")))

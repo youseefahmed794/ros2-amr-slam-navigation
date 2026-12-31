@@ -13,6 +13,15 @@ def valid_pose(msg):
     p,q=msg.position,msg.orientation
     return all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w)) and abs(math.hypot(q.x,q.y,q.z,q.w)-1.)<=.001
 
+def stationary_amcl_predicate(m):
+    p=m.pose.pose.position;q=m.pose.pose.orientation;c=m.pose.covariance
+    # Exact original observer expression. Its final comparison may be a
+    # NumPy Boolean because native Jazzy covariance is a fixed numeric array.
+    return (m.header.frame_id=="map" and len(c)==36 and
+            all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
+            abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001 and
+            min(c[0],c[7],c[35])>=0)
+
 def attributed(node,query):
     expected={"/navigate_to_pose":("bt_navigator","/","nav2_msgs/action/NavigateToPose"),
               "/compute_path_to_pose":("planner_server","/","nav2_msgs/action/ComputePathToPose")}
@@ -33,6 +42,10 @@ class GuardReadinessProbe:
         self.witness.clock_sample(source_ns(m.clock),time.monotonic_ns() if now is None else now)
     def sample(self,name,header,valid,now=None):
         self.witness.sample(name,source_ns(header),time.monotonic_ns() if now is None else now,valid)
+    def amcl_seen(self,m,now=None):
+        # Normalize this computed predicate only, not arbitrary validity flags
+        # or the pose itself. Keep Witness.sample strict and all checks intact.
+        self.sample("amcl_pose",m.header,bool(stationary_amcl_predicate(m)),now)
     def imu_seen(self,m):
         q=m.orientation
         norm=math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)

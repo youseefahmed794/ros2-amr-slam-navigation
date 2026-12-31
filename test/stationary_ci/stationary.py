@@ -902,7 +902,7 @@ def observe(out):
                 all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
                 abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001 and
                 min(c[0],c[7],c[35])>=0)
-            if guard_probe:guard_probe.sample("amcl_pose",m.header,valid["amcl"])
+            if guard_probe:guard_probe.amcl_seen(m)
             positive_prior.pose_seen(m,valid["amcl"])
             freshness.pose_seen(m,valid["amcl"])
         def map_cb(m):
