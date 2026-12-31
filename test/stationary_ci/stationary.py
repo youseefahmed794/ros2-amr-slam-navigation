@@ -70,6 +70,69 @@ def resources(pids=()):
 def enough(r):
     return r["MemAvailable_KiB"]>=2*1024*1024 and r["disk_free_bytes"]>=2*1024**3
 
+class AmclDiagnostic:
+    """Bounded aggregate counters; never influences the readiness gate."""
+    KEYS=("frame_map","covariance_length_36","pose_and_covariance_finite",
+          "quaternion_unit","planar_diagonal_nonnegative")
+    def __init__(self):
+        self.messages=0
+        self.valid_messages=0
+        self.failed={key:0 for key in self.KEYS}
+        self.not_assessed={key:0 for key in self.KEYS}
+        self.exceptions=0
+        self.latest=None
+        self.first_source_ns=None
+        self.last_source_ns=None
+
+    def observe(self,m):
+        self.messages+=1
+        checks=dict.fromkeys(self.KEYS)
+        try:
+            p=m.pose.pose.position;q=m.pose.pose.orientation;c=m.pose.covariance
+            checks["frame_map"]=bool(m.header.frame_id=="map")
+            checks["covariance_length_36"]=len(c)==36
+            checks["pose_and_covariance_finite"]=all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c))
+            if all(math.isfinite(v) for v in (q.x,q.y,q.z,q.w)):
+                checks["quaternion_unit"]=abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001
+            if len(c)==36 and all(math.isfinite(c[i]) for i in (0,7,35)):
+                checks["planar_diagonal_nonnegative"]=bool(min(c[0],c[7],c[35])>=0)
+        except (AttributeError,TypeError,ValueError,OverflowError,IndexError):
+            self.exceptions+=1
+        ok=all(value is True for value in checks.values())
+        self.valid_messages+=int(ok)
+        for key,value in checks.items():
+            if value is False:self.failed[key]+=1
+            elif value is None:self.not_assessed[key]+=1
+        self.latest={"valid":ok,"predicates":checks}
+        try:
+            sec=m.header.stamp.sec; ns=m.header.stamp.nanosec
+            if type(sec) is int and type(ns) is int and 0<=ns<1_000_000_000:
+                stamp=sec*1_000_000_000+ns
+                if self.first_source_ns is None:self.first_source_ns=stamp
+                self.last_source_ns=stamp
+        except (AttributeError,TypeError,ValueError,OverflowError):
+            pass
+
+    def report(self):
+        return {"messages_received":self.messages,"messages_valid":self.valid_messages,
+                "status":"no_sample" if not self.messages else
+                         ("latest_valid" if self.latest["valid"] else "latest_invalid"),
+                "predicate_false_counts":self.failed.copy(),
+                "predicate_not_assessed_counts":self.not_assessed.copy(),
+                "diagnostic_exceptions":self.exceptions,"latest":self.latest,
+                "first_source_ros_ns":self.first_source_ns,"last_source_ros_ns":self.last_source_ns}
+
+def offered_qos_diagnostic(node):
+    """Read-only endpoint query. Bounded output; no identities or GIDs."""
+    try:
+        infos=node.get_publishers_info_by_topic("/amcl_pose")
+        return {"publisher_count":len(infos),"profiles":[
+            {"reliability":info.qos_profile.reliability.name,
+             "durability":info.qos_profile.durability.name}
+            for info in infos[:8]],"truncated":len(infos)>8}
+    except Exception as exc:
+        return {"query_error_type":type(exc).__name__}
+
 def verify_env():
     if os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE")!="LOCALHOST" or os.environ.get("GZ_IP")!="127.0.0.1":
         raise RuntimeError("isolated loopback environment missing")
@@ -100,6 +163,7 @@ def observe(out):
     report={"mode":"actual_stationary_gazebo_readiness_no_goal","passed":False,
             "thresholds":{"max_stationary_drift_m":MAX_STATIONARY_DRIFT_M,"wall_seconds":RUN_SECONDS}}
     node=None
+    amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
         node=Node("warehouse_stationary_observer",enable_rosout=False)
@@ -122,6 +186,7 @@ def observe(out):
             p=m.pose.pose.position
             valid["wheel_odom"]=all(math.isfinite(v) for v in (p.x,p.y,p.z))
         def amcl_cb(m):
+            amcl_live.observe(m)
             p=m.pose.pose.position;q=m.pose.pose.orientation;c=m.pose.covariance
             valid["amcl"]=(m.header.frame_id=="map" and len(c)==36 and
                 all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
@@ -138,6 +203,10 @@ def observe(out):
         node.create_subscription(LaserScan,"/scan",scan_cb,qos)
         node.create_subscription(Odometry,"/wheel_odom",odom_cb,qos)
         node.create_subscription(PoseWithCovarianceStamped,"/amcl_pose",amcl_cb,qos)
+        # Diagnostic only: does a reliable transient-local subscriber see a
+        # retained pose missed by the original BEST_EFFORT/VOLATILE observer?
+        # This callback never sets valid["amcl"] or any readiness criterion.
+        node.create_subscription(PoseWithCovarianceStamped,"/amcl_pose",amcl_latched.observe,mapq)
         node.create_subscription(OccupancyGrid,"/map",map_cb,mapq)
         node.create_subscription(Twist,"/cmd_vel",twist_cb,qos)
         tf=Buffer();listener=TransformListener(tf,node)
@@ -173,6 +242,10 @@ def observe(out):
     except Exception as exc:
         report["error"]=str(exc)
     finally:
+        report["amcl_diagnostics"]={"original_live":amcl_live.report(),
+            "diagnostic_transient_local":amcl_latched.report(),
+            "offered_qos":offered_qos_diagnostic(node) if node else {"query_error_type":"node_unavailable"},
+            "gate_unchanged":True}
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
