@@ -273,6 +273,161 @@ class ParticleCloudDiagnostic:
         json.dumps(result,allow_nan=False)
         return result
 
+# Experiment constants deliberately use the upstream Nav2 1.3.14 localization
+# test's positive diagonal as a synthetic fixture, not measured sensor uncertainty.
+PRIOR_DIAGONAL=(0.08,0.08,0.05)  # x/y m^2, yaw rad^2
+PRIOR_POSE=(1.5,0.0,0.0)
+PRIOR_STAGE=Path("/tmp/warehouse_stationary_ws/src/amr_slam_navigation/config/nav2_params.yaml")
+PRIOR_MAX_AGE_NS=1_000_000_000
+
+def prior_params(text):
+    import yaml
+    p=yaml.safe_load(text)["amcl"]["ros__parameters"]
+    if p.get("use_sim_time") is not True or p.get("global_frame_id")!="map" or p.get("odom_frame_id")!="odom" or p.get("base_frame_id")!="base_footprint":
+        raise RuntimeError("unexpected AMCL frames/time")
+    if p.get("initial_pose")!={"x":1.5,"y":0.0,"z":0.0,"yaw":0.0}:
+        raise RuntimeError("unexpected nominal pose")
+    return p
+
+def staged_prior_text(text):
+    # Only alter the staged copy's automatic initial-pose switch. No production
+    # configuration, filter noise, readiness threshold, or control changes.
+    import yaml
+    if prior_params(text).get("set_initial_pose") is not True:
+        raise RuntimeError("unexpected source startup mode")
+    old="    set_initial_pose: true\n";new="    set_initial_pose: false\n"
+    if text.count(old)!=1:raise RuntimeError("ambiguous startup parameter")
+    result=text.replace(old,new)
+    a=yaml.safe_load(text);b=yaml.safe_load(result)
+    a["amcl"]["ros__parameters"]["set_initial_pose"]=False
+    if a!=b:raise RuntimeError("staged prior edit changed other parameters")
+    return result
+
+def verify_prior_environment():
+    verify_env()
+    if os.environ.get("GITHUB_ACTIONS")!="true":raise RuntimeError("experiment restricted to GitHub CI")
+
+def stage_positive_prior(path):
+    verify_prior_environment()
+    if path.resolve()!=PRIOR_STAGE.resolve() or path.is_symlink():
+        raise RuntimeError("not the disposable staged config")
+    text=path.read_text();staged=staged_prior_text(text)
+    path.write_text(staged)
+    return {"staged_set_initial_pose":False,"only_staged_auto_init_changed":True,
+            "prior_pose":PRIOR_POSE,"prior_diagonal":PRIOR_DIAGONAL}
+
+def prior_message(factory,stamp_ns):
+    if type(stamp_ns) is not int or not 0<stamp_ns<2**31*1_000_000_000:
+        raise ValueError("positive simulation clock required")
+    m=factory()
+    m.header.frame_id="map";m.header.stamp.sec=stamp_ns//1_000_000_000
+    m.header.stamp.nanosec=stamp_ns%1_000_000_000
+    p=m.pose.pose.position;p.x,p.y,p.z=PRIOR_POSE
+    q=m.pose.pose.orientation;q.x=q.y=q.z=0.0;q.w=1.0
+    c=[0.0]*36
+    for i,v in zip((0,7,35),PRIOR_DIAGONAL):c[i]=v
+    if not all(math.isfinite(v) for v in c) or min(c[i] for i in (0,7,35))<=0:
+        raise RuntimeError("prior covariance contract")
+    m.pose.covariance=c
+    return m
+
+class PositivePriorExperiment:
+    """One explicit localization initialization, never an action or velocity."""
+    def __init__(self):
+        self.clock_ns=None;self.clock_receipt_ns=None;self.clock_fault=False
+        self.scan_ns=None;self.scan_frame=None;self.scan_receipt_ns=None
+        self.pub=None;self.attempted=False;self.published=False;self.blocker=None
+        self.publish_stamp_ns=None;self.publish_receipt_ns=None
+        self.post_poses=0;self.valid_post_pose=None;self.precondition_checks={}
+
+    def clock_seen(self,m):
+        try:
+            t=m.clock.sec*1_000_000_000+m.clock.nanosec
+            if not 0<=m.clock.nanosec<1_000_000_000 or t<0 or (self.clock_ns is not None and t<self.clock_ns):
+                self.clock_fault=True;return
+            self.clock_ns=t;self.clock_receipt_ns=time.monotonic_ns()
+        except (AttributeError,TypeError,ValueError,OverflowError):self.clock_fault=True
+
+    def scan_seen(self,m,valid):
+        self.scan_ns=None;self.scan_frame=None;self.scan_receipt_ns=None
+        if not valid:return
+        try:
+            sec=m.header.stamp.sec;ns=m.header.stamp.nanosec
+            if not m.header.frame_id or type(sec) is not int or type(ns) is not int or sec<0 or not 0<=ns<1_000_000_000:return
+            self.scan_ns=sec*1_000_000_000+ns;self.scan_frame=m.header.frame_id
+            self.scan_receipt_ns=time.monotonic_ns()
+        except (AttributeError,TypeError,ValueError,OverflowError):pass
+
+    def fresh(self,now_ns):
+        return bool(not self.clock_fault and self.clock_ns is not None and self.clock_ns>0
+            and self.scan_ns is not None and self.scan_frame and self.scan_receipt_ns is not None
+            and self.clock_receipt_ns is not None and 0<=self.clock_ns-self.scan_ns<=PRIOR_MAX_AGE_NS
+            and 0<=now_ns-self.scan_receipt_ns<=PRIOR_MAX_AGE_NS
+            and 0<=now_ns-self.clock_receipt_ns<=PRIOR_MAX_AGE_NS)
+
+    @staticmethod
+    def sole_amcl(infos):
+        return len(infos)==1 and infos[0].node_name=="amcl" and infos[0].node_namespace=="/" and infos[0].topic_type=="geometry_msgs/msg/PoseWithCovarianceStamped"
+
+    @staticmethod
+    def sole_own(infos):
+        return len(infos)==1 and infos[0].node_name=="warehouse_stationary_observer" and infos[0].node_namespace=="/" and infos[0].topic_type=="geometry_msgs/msg/PoseWithCovarianceStamped"
+
+    def maybe_initialize(self,node,factory,qos,checks,existing_pose_count,tf_ready):
+        if self.attempted or self.blocker:return
+        if existing_pose_count:
+            self.blocker="unexpected_AMCL_pose_before_initialization";return
+        if self.clock_fault:
+            self.blocker="clock_regression_or_invalid";return
+        now=time.monotonic_ns()
+        self.precondition_checks={**checks,"fresh_clock_scan":self.fresh(now),"scan_time_tf":bool(tf_ready)}
+        if not all(self.precondition_checks.values()):return
+        try:
+            verify_prior_environment()
+            subs=node.get_subscriptions_info_by_topic("/initialpose")
+            pubs=node.get_publishers_info_by_topic("/initialpose")
+            if not self.sole_amcl(subs):
+                # Missing discovery can recover. A different or extra endpoint cannot.
+                if subs:self.blocker="unexpected_initialpose_subscriber"
+                return
+            if self.pub is None:
+                if pubs:self.blocker="unexpected_initialpose_publisher";return
+                self.pub=node.create_publisher(factory,"/initialpose",qos)
+                return  # require a later loop with discovery and match confirmed
+            if pubs and not self.sole_own(pubs):
+                self.blocker="unexpected_initialpose_publisher";return
+            if not self.sole_own(pubs) or self.pub.get_subscription_count()!=1:return
+            # Recheck freshness immediately before the single allowed publish.
+            if not self.fresh(time.monotonic_ns()):return
+            m=prior_message(factory,self.clock_ns)
+            self.attempted=True
+            self.publish_stamp_ns=self.clock_ns;self.publish_receipt_ns=time.monotonic_ns()
+            self.pub.publish(m)
+            self.published=True
+        except Exception as exc:
+            self.blocker="initialpose_error:"+type(exc).__name__
+
+    def pose_seen(self,m,valid):
+        if not self.published:return
+        self.post_poses+=1
+        try:
+            stamp=m.header.stamp.sec*1_000_000_000+m.header.stamp.nanosec
+            if valid and m.header.frame_id=="map" and 0<=m.header.stamp.nanosec<1_000_000_000 and stamp>=self.publish_stamp_ns:
+                self.valid_post_pose={"source_stamp_ns":stamp,"receipt_monotonic_ns":time.monotonic_ns(),
+                    "diagonal":{"x_m2":float(m.pose.covariance[0]),"y_m2":float(m.pose.covariance[7]),"yaw_rad2":float(m.pose.covariance[35])}}
+        except (AttributeError,TypeError,ValueError,OverflowError,IndexError):pass
+
+    def report(self):
+        age=(self.clock_ns-self.valid_post_pose["source_stamp_ns"]) if self.clock_ns is not None and self.valid_post_pose else None
+        return {"prior_pose":PRIOR_POSE,"prior_diagonal":PRIOR_DIAGONAL,"attempted":self.attempted,"published":self.published,
+                "publish_stamp_ns":self.publish_stamp_ns,"publish_receipt_ns":self.publish_receipt_ns,
+                "post_publish_pose_messages":self.post_poses,"valid_post_publish_pose":self.valid_post_pose,
+                "last_observed_pose_source_age_ns":age,"precondition_checks":self.precondition_checks,
+                "clock_fault":self.clock_fault,"blocker":self.blocker,
+                "experiment_observation_ok":bool(self.published and self.valid_post_pose and age is not None and age>=0 and not self.clock_fault and not self.blocker),
+                "actual_AMCL_receipt_requires_launch_log_confirmation":True,
+                "stationary_snapshot_only":True}
+
 def offered_qos_diagnostic(node):
     """Read-only endpoint query. Bounded output; no identities or GIDs."""
     try:
@@ -302,6 +457,7 @@ def observe(out):
     import rclpy
     from rclpy.node import Node
     from rclpy.time import Time
+    from rclpy.clock import ClockType
     from rclpy.qos import QoSProfile,ReliabilityPolicy,DurabilityPolicy
     from rclpy.action.graph import get_action_names_and_types
     from rosgraph_msgs.msg import Clock
@@ -311,20 +467,23 @@ def observe(out):
     from geometry_msgs.msg import PoseWithCovarianceStamped,Twist
     from lifecycle_msgs.srv import GetState
     from tf2_ros import Buffer,TransformListener
-    verify_env()
+    verify_prior_environment()
     report={"mode":"actual_stationary_gazebo_readiness_no_goal","passed":False,
             "thresholds":{"max_stationary_drift_m":MAX_STATIONARY_DRIFT_M,"wall_seconds":RUN_SECONDS}}
     node=None
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
     particle_diagnostic=ParticleCloudDiagnostic()
+    positive_prior=PositivePriorExperiment()
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
         node=Node("warehouse_stationary_observer",enable_rosout=False)
         qos=QoSProfile(depth=5,reliability=ReliabilityPolicy.BEST_EFFORT,durability=DurabilityPolicy.VOLATILE)
         mapq=QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE,durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        priorq=QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE,durability=DurabilityPolicy.VOLATILE)
         clock=[];gt=[];valid={"scan":False,"wheel_odom":False,"amcl":False,"map":False}
         nonzero=[False]
         def clock_cb(m):
+            positive_prior.clock_seen(m)
             t=m.clock.sec+m.clock.nanosec/1e9
             if not clock:clock.extend([t,t])
             else:clock[1]=t
@@ -335,6 +494,7 @@ def observe(out):
             gt[2]=max(gt[2],math.hypot(p.x-gt[0],p.y-gt[1]));gt[3]+=1
         def scan_cb(m):
             valid["scan"]=bool(m.ranges and any(math.isfinite(v) and m.range_min<=v<=m.range_max for v in m.ranges))
+            positive_prior.scan_seen(m,valid["scan"])
         def odom_cb(m):
             p=m.pose.pose.position
             valid["wheel_odom"]=all(math.isfinite(v) for v in (p.x,p.y,p.z))
@@ -346,6 +506,7 @@ def observe(out):
                 all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
                 abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001 and
                 min(c[0],c[7],c[35])>=0)
+            positive_prior.pose_seen(m,valid["amcl"])
         def map_cb(m):
             valid["map"]=(m.header.frame_id=="map" and m.info.width==620 and m.info.height==420
                 and abs(m.info.resolution-.05)<1e-6 and len(m.data)==620*420)
@@ -389,6 +550,20 @@ def observe(out):
                 lifecycle=states.copy(),ground_truth_samples=gt[3] if gt else 0,
                 max_stationary_drift_m=gt[2] if gt else None,clock_advance_s=clock[1]-clock[0] if clock else None)
             if nonzero[0] or (gt and gt[2]>MAX_STATIONARY_DRIFT_M):break
+            if not positive_prior.attempted and not positive_prior.blocker:
+                tf_prior=False
+                if positive_prior.scan_ns is not None and positive_prior.scan_frame:
+                    try:
+                        scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
+                        tf_prior=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
+                    except Exception:pass
+                initial_checks={"map":valid["map"],"scan":valid["scan"],"wheel_odom":valid["wheel_odom"],
+                    "clock_advances":ready["clock_advances"],"ground_truth_stationary":ready["ground_truth_stationary"],
+                    "ground_truth_at_nominal":bool(gt and math.hypot(gt[0]-PRIOR_POSE[0],gt[1]-PRIOR_POSE[1])<=MAX_STATIONARY_DRIFT_M),
+                    "zero_commands":ready["no_nonzero_cmd_vel_observed"],
+                    "amcl_active":states.get("amcl")=="active","map_server_active":states.get("map_server")=="active"}
+                positive_prior.maybe_initialize(node,PoseWithCovarianceStamped,priorq,initial_checks,
+                    amcl_live.messages+amcl_latched.messages,tf_prior)
             if all(ready.values()):
                 stable_since=stable_since or time.monotonic()
                 if time.monotonic()-stable_since>=3:
@@ -404,6 +579,9 @@ def observe(out):
         pose_eps=particle_diagnostic.endpoint_summary(node,"/amcl_pose") if node else {}
         cloud_eps=particle_diagnostic.endpoint_summary(node,"/particle_cloud") if node else {}
         report["particle_cloud_diagnostic"]=particle_diagnostic.report(pose_eps,cloud_eps)
+        report["original_runtime_gate_passed"]=report["passed"]
+        report["positive_prior_experiment"]=positive_prior.report()
+        report["passed"]=bool(report["passed"] and report["positive_prior_experiment"]["experiment_observation_ok"])
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -411,10 +589,12 @@ def observe(out):
     return 0 if report["passed"] else 1
 
 def run(out):
-    verify_env()
+    verify_prior_environment()
     from ament_index_python.packages import get_package_share_directory
     share=Path(get_package_share_directory("amr_slam_navigation"))
     verify_bridge(share/"config/gazebo_bridge.yaml")
+    if prior_params((share/"config/nav2_params.yaml").read_text()).get("set_initial_pose") is not False:
+        raise RuntimeError("automatic initialization not disabled in staged config")
     if not (share/"launch/navigation.launch.py").is_file():raise RuntimeError("installed launch missing")
     pre=subprocess.run([sys.executable,"-B","-m","amr_slam_navigation.runtime_execution","check-domain"],timeout=15,check=True)
     report={"mode":"stationary_no_goal","passed":False,"resources":[],"owned_cleanup":[]}
@@ -454,8 +634,10 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     g=p.add_mutually_exclusive_group(required=True)
     g.add_argument("--strip-bridge",type=Path);g.add_argument("--observe",type=Path);g.add_argument("--run",type=Path)
+    g.add_argument("--stage-positive-prior",type=Path)
     a=p.parse_args()
     if a.strip_bridge:print(json.dumps(strip_motion_bridge(a.strip_bridge)));return 0
+    if a.stage_positive_prior:print(json.dumps(stage_positive_prior(a.stage_positive_prior)));return 0
     if a.observe:return observe(a.observe)
     def terminate(signum,frame):raise KeyboardInterrupt("stationary runner interrupted")
     signal.signal(signal.SIGTERM,terminate)
