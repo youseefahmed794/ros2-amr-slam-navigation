@@ -29,6 +29,13 @@ def guard_readiness_enabled():
         raise RuntimeError("guard-readiness requires isolated CI with planning disabled")
     return flag=="1"
 
+def actual_observer_enabled():
+    flag=os.environ.get("WAREHOUSE_OBSERVER_NO_GOAL","0")
+    if flag not in ("0","1"):raise RuntimeError("invalid actual-observer flag")
+    if flag=="1" and not guard_readiness_enabled():
+        raise RuntimeError("actual observer requires the isolated guard experiment")
+    return flag=="1"
+
 def strip_motion_bridge(path):
     """Mutate staged disposable copy only. Refuse unknown direction/topic."""
     import yaml
@@ -1028,6 +1035,7 @@ def run(out):
     verify_prior_environment()
     planning_enabled()
     guard_readiness_enabled()
+    actual_observer=actual_observer_enabled()
     from ament_index_python.packages import get_package_share_directory
     share=Path(get_package_share_directory("amr_slam_navigation"))
     verify_bridge(share/"config/gazebo_bridge.yaml")
@@ -1041,7 +1049,7 @@ def run(out):
     try:
         initial=resources();report["resources"].append(initial)
         if not enough(initial):raise RuntimeError("resource gate")
-        with (out/"launch.log").open("w") as launchlog,(out/"observer.log").open("w") as observerlog:
+        with (out/"launch.log").open("w") as launchlog,(out/"observer.log").open("w") as observerlog,(out/"actual_runtime_observer.log").open("w") as actuallog:
             launch=subprocess.Popen(["xvfb-run","-a","-s","-screen 0 1280x720x24",
                 "ros2","launch","amr_slam_navigation","navigation.launch.py","gui:=false","rviz:=false"],
                 env={**os.environ,"LIBGL_ALWAYS_SOFTWARE":"1"},stdout=launchlog,stderr=subprocess.STDOUT,start_new_session=True)
@@ -1049,8 +1057,13 @@ def run(out):
             worker=subprocess.Popen([sys.executable,"-B",__file__,"--observe",str(out/"observation.json")],
                 stdout=observerlog,stderr=subprocess.STDOUT,start_new_session=True)
             processes.append(worker)
+            actual=None
+            if actual_observer:
+                actual=subprocess.Popen([sys.executable,"-B",__file__,"--actual-observer",
+                    str(out/"actual_runtime_observer.json")],stdout=actuallog,stderr=subprocess.STDOUT,start_new_session=True)
+                processes.append(actual)
             deadline=time.monotonic()+RUN_SECONDS
-            while worker.poll() is None:
+            while worker.poll() is None or (actual is not None and actual.poll() is None):
                 if launch.poll() is not None:raise RuntimeError("launch exited early")
                 if time.monotonic()>=deadline:raise RuntimeError("stationary wall deadline")
                 r=resources([p.pid for p in processes]);report["resources"].append(r)
@@ -1058,6 +1071,16 @@ def run(out):
                 time.sleep(2)
             report["observer_exit_code"]=worker.returncode
             report["passed"]=worker.returncode==0 and json.loads((out/"observation.json").read_text())["passed"]
+            if actual is not None:
+                report["actual_observer_exit_code"]=actual.returncode
+                evidence_path=out/"actual_runtime_observer.json"
+                actual_report=json.loads(evidence_path.read_text()) if evidence_path.is_file() else {}
+                report["actual_observer_passed"]=bool(actual.returncode==0
+                    and actual_report.get("passive_snapshot_passed") is True
+                    and actual_report.get("action_clients_created")==0
+                    and actual_report.get("no_navigation_goal_sent") is True
+                    and actual_report.get("readiness_all_checks_passed") is False)
+                report["passed"]=report["passed"] and report["actual_observer_passed"]
     except Exception as exc:
         report["error"]=str(exc)
     finally:
@@ -1078,9 +1101,18 @@ def main():
     g=p.add_mutually_exclusive_group(required=True)
     g.add_argument("--strip-bridge",type=Path);g.add_argument("--observe",type=Path);g.add_argument("--run",type=Path)
     g.add_argument("--stage-positive-prior",type=Path)
+    g.add_argument("--actual-observer",type=Path)
     a=p.parse_args()
     if a.strip_bridge:print(json.dumps(strip_motion_bridge(a.strip_bridge)));return 0
     if a.stage_positive_prior:print(json.dumps(stage_positive_prior(a.stage_positive_prior)));return 0
+    if a.actual_observer:
+        if not actual_observer_enabled():raise RuntimeError("actual observer flag required")
+        verify_prior_environment()
+        from amr_slam_navigation.runtime_validation import make_plan
+        from amr_slam_navigation.runtime_observer import probe
+        plan=make_plan("straight",int(os.environ["ROS_DOMAIN_ID"]),os.environ["GZ_PARTITION"],
+                       startup_seconds=RUN_SECONDS-6,goal_timeout=1.0)
+        return 0 if probe(a.actual_observer,plan,readiness_only=True) else 1
     if a.observe:return observe(a.observe)
     def terminate(signum,frame):raise KeyboardInterrupt("stationary runner interrupted")
     signal.signal(signal.SIGTERM,terminate)

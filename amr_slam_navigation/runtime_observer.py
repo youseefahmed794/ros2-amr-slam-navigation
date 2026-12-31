@@ -6,9 +6,45 @@ domain isolation, process cleanup, and the validated run plan.
 
 import json
 import math
+import os
+from pathlib import Path
 import time
 
-def probe(output, plan):
+
+def verify_passive_environment(plan, env=None, bridge_rows=None):
+    """Fail closed: the no-goal experiment is limited to the staged CI bridge."""
+    env = os.environ if env is None else env
+    if (env.get('GITHUB_ACTIONS') != 'true' or env.get('WAREHOUSE_OBSERVER_NO_GOAL') != '1'
+            or env.get('WAREHOUSE_GUARD_READINESS') != '1' or env.get('WAREHOUSE_PLAN_ONLY') != '0'
+            or env.get('ROS_AUTOMATIC_DISCOVERY_RANGE') != 'LOCALHOST' or env.get('GZ_IP') != '127.0.0.1'
+            or env.get('ROS_DOMAIN_ID') != str(plan['ros_domain_id'])
+            or env.get('GZ_PARTITION') != plan['gz_partition']
+            or not plan['gz_partition'].startswith('warehouse-stationary-ci-')
+            or any(env.get(k) for k in ('ROS_STATIC_PEERS','ROS_DISCOVERY_SERVER','CYCLONEDDS_URI',
+                                         'FASTRTPS_DEFAULT_PROFILES_FILE','FASTDDS_DEFAULT_PROFILES_FILE'))):
+        raise RuntimeError('passive observer requires isolated stationary GitHub CI')
+    if bridge_rows is None:
+        import yaml
+        from ament_index_python.packages import get_package_share_directory
+        path = Path(get_package_share_directory('amr_slam_navigation'))/'config/gazebo_bridge.yaml'
+        bridge_rows = yaml.safe_load(path.read_text())
+    topics={'/clock','/wheel_odom','/imu/data','/scan','/ground_truth','/joint_states','/tf'}
+    if (not isinstance(bridge_rows,list) or len(bridge_rows)!=len(topics)
+            or any(not isinstance(r,dict) or r.get('direction')!='GZ_TO_ROS' for r in bridge_rows)
+            or {r.get('ros_topic_name') for r in bridge_rows}!=topics):
+        raise RuntimeError('passive observer requires exclusively read-only staged bridge')
+
+
+def passive_snapshot_checks(checks, bridge_subscriber_absent):
+    """Do not redefine the production motion gate. Report a separate CI gate."""
+    if 'bridge_subscribes_to_smoothed_command' not in checks:
+        raise ValueError('missing original bridge check')
+    return {**{k:v for k,v in checks.items() if k!='bridge_subscribes_to_smoothed_command'},
+            'read_only_bridge_confirmed_and_no_command_bridge_subscriber': bridge_subscriber_absent is True
+            and checks['bridge_subscribes_to_smoothed_command'] is False}
+
+
+def probe(output, plan, *, readiness_only=False):
     from .runtime_validation import (
         LIMITS, evaluate_navigation_result, make_plan, write_json,
     )
@@ -21,9 +57,12 @@ def probe(output, plan):
     )
     if plan != validated:
         raise ValueError("Plan differs from validated case configuration")
+    if type(readiness_only) is not bool:
+        raise ValueError('readiness_only must be boolean')
+    if readiness_only:
+        verify_passive_environment(plan)
     target = plan["target_map_pose"]
     import rclpy
-    from rclpy.action import ActionClient
     from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
     from sensor_msgs.msg import LaserScan, Imu
     from nav_msgs.msg import Odometry, OccupancyGrid
@@ -148,8 +187,11 @@ def probe(output, plan):
     clients = {name:node.create_client(GetState,'/'+name+'/get_state') for name in names}
     pending = {}
     next_query = 0.0
-    navigate = ActionClient(node,NavigateToPose,'/navigate_to_pose')
-    planner = ActionClient(node,ComputePathToPose,'/compute_path_to_pose')
+    navigate = planner = None
+    if not readiness_only:
+        from rclpy.action import ActionClient
+        navigate = ActionClient(node,NavigateToPose,'/navigate_to_pose')
+        planner = ActionClient(node,ComputePathToPose,'/compute_path_to_pose')
     start = time.monotonic()
     next_progress = 15.0
     def poll_lifecycle():
@@ -195,17 +237,14 @@ def probe(output, plan):
                        for k,v in expected.items())
         except Exception:
             return False
-    try:
-        while time.monotonic()-start<plan['startup_seconds']:
-            pump()
-            elapsed=time.monotonic()-start
-            if elapsed>=next_progress:
-                active = [name for name,state in data['lifecycle_latest'].items() if state==[3,'active']]
-                print('NAV2_READINESS_PROGRESS_SECONDS:',round(elapsed,1),'ACTIVE_NODES:',active,flush=True)
-                next_progress += 15.0
+    def snapshot():
         data['poses'] = poses
-        data['action_servers_ready'] = {'navigate_to_pose':navigate.server_is_ready(),
-                                        'compute_path_to_pose':planner.server_is_ready()}
+        attributed=endpoints_current()
+        if readiness_only:
+            data['action_server_evidence']='graph attribution only; no action client constructed'
+        data['action_servers_ready'] = ({'navigate_to_pose':attributed,'compute_path_to_pose':attributed}
+                                        if readiness_only else {'navigate_to_pose':navigate.server_is_ready(),
+                                        'compute_path_to_pose':planner.server_is_ready()})
         data['tf_available'] = {target+'<-'+source:bool(buffer.can_transform(target,source,rclpy.time.Time()))
                                for target,source in [('odom','base_footprint'),('base_footprint','laser_link'),('map','base_footprint')]}
         header = last_scan[0]
@@ -241,7 +280,7 @@ def probe(output, plan):
         now=time.monotonic_ns()
         guard_checks=readiness(now,witness.previous_clock,witness.clock,
                                witness.effective_lifecycle(),witness.streams,
-                               endpoints_current(),all(data['checks'].values()))
+                               attributed,all(data['checks'].values()))
         guard_checks['no_clock_fault']=not witness.clock_fault
         guard_checks['no_invalid_stream']=not witness.stream_faults
         data['current_readiness_contract']=guard_checks
@@ -251,6 +290,51 @@ def probe(output, plan):
         if clock_ns[0] is not None and last_clock_wall[0]>first_clock_wall[0]:
             data['observed_clock_to_wall_ratio'] = (clock_ns[1]-clock_ns[0])/1e9/(last_clock_wall[0]-first_clock_wall[0])
         data['topics'] = node.get_topic_names_and_types()
+
+        if readiness_only:
+            passive_checks=passive_snapshot_checks(data['checks'],'ros_gz_bridge' not in subscribers)
+            passive_guard=readiness(now,witness.previous_clock,witness.clock,witness.effective_lifecycle(),
+                                    witness.streams,attributed,all(passive_checks.values()))
+            passive_guard['no_clock_fault']=not witness.clock_fault
+            passive_guard['no_invalid_stream']=not witness.stream_faults
+            data['passive_checks']=passive_checks
+            data['passive_current_readiness_contract']=passive_guard
+            data['passive_streams']={k:{'source_age_ns':witness.clock.source-v.source if witness.clock else None,
+                                         'receipt_age_ns':now-v.receipt,'valid':v.valid} for k,v in witness.streams.items()}
+            data['passive_snapshot_passed']=all(passive_checks.values()) and all(passive_guard.values())
+            data['passive_snapshot_attempts']=data.get('passive_snapshot_attempts',0)+1
+            blockers=[k for k,v in {**passive_checks,**passive_guard}.items() if not v]
+            data.setdefault('passive_first_blockers',blockers)
+            data['passive_last_blockers']=blockers
+            data['passive_stream_faults']=sorted(witness.stream_faults)
+
+    try:
+        next_snapshot=8.0
+        while time.monotonic()-start<plan['startup_seconds']:
+            pump()
+            elapsed=time.monotonic()-start
+            if readiness_only and elapsed>=next_snapshot:
+                snapshot()
+                if data['passive_snapshot_passed']:
+                    break
+                next_snapshot=elapsed+.15
+            if elapsed>=next_progress:
+                active = [name for name,state in data['lifecycle_latest'].items() if state==[3,'active']]
+                print('NAV2_READINESS_PROGRESS_SECONDS:',round(elapsed,1),'ACTIVE_NODES:',active,flush=True)
+                next_progress += 15.0
+        if not (readiness_only and data.get('passive_snapshot_passed') is True):
+            snapshot()
+        if readiness_only:
+            data['observation_mode']='actual_runtime_observer_passive_no_goal'
+            data['action_clients_created']=0
+            data['no_navigation_goal_sent']=True
+            data['navigation_result']={'request_sent':False,'accepted':False,'passed':False,
+                                       'error':'read-only experiment; navigation not evaluated'}
+            data['plan']=plan
+            write_json(output,data)
+            print(json.dumps(data,indent=2),flush=True)
+            print('ACTUAL_RUNTIME_PASSIVE_READINESS_PASSED:',data['passive_snapshot_passed'],flush=True)
+            return bool(data['passive_snapshot_passed'])
 
         report = {'request_sent':False, 'accepted':False, 'passed':False,
                   'safety_abort':None, 'target_map_pose':list(target)}
