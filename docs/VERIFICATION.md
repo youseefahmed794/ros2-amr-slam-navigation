@@ -11,7 +11,8 @@ pytest test/ -v
 
 - **Recorded 2026-12-09:** 32 passed in 22.17 s across all 6 test modules (`test_benchmarks.py`, `test_config.py`, `test_robot_support.py`, `test_runtime_processes.py`, `test_runtime_validation.py`, `test_waypoint_logic.py`).
 - **Recorded 2026-12-31 (merged main):** [GitHub Actions run 52986341086](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/52986341086), commit `eff1e3fd2a4b72fff9c2996d3e740a1ba157c33e`: 45 standalone pytest tests passed, `colcon build` succeeded, all 6 CTest targets passed, and `colcon test-result` reported 39 entries, 0 errors/failures/skips. Counts overlap and are not independent totals.
-- GitHub Actions CI runs the offline pytest suite, `colcon build --symlink-install`, and `colcon test`; it does not launch Gazebo or RViz. Archived endpoint tests reproduce saved numerical evidence only.
+- **Recorded 2026-12-31 (post-PR23 main):** [GitHub Actions run 53041378410](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53041378410), commit `55165b4a19d1ed4853da3a8f09b579d00e6cc53a`: 156 standalone pytest tests passed, one skipped; `colcon build` succeeded; all 6 CTest targets passed; 39 colcon result entries, 0 errors/failures/skips. Counts overlap and are not independent totals.
+- Regular `CI` runs offline pytest, `colcon build`, and `colcon test`; it does not launch Gazebo or RViz. Separate, branch-restricted stationary diagnostic workflows use simulated Jazzy/Gazebo under the evidence boundaries below. Archived endpoint tests reproduce saved numerical evidence only.
 
 ## 2. Build and Plan-Only CLI Check
 
@@ -90,3 +91,17 @@ archive are unchanged by this audit.
 
 This new audit complements, rather than replaces, the runtime-validation guide
 and its retained development attempts.
+
+## 7. Stationary read-only simulation evidence
+
+Merged [PR #23](https://github.com/youseefahmed794/ros2-amr-slam-navigation/pull/23) extracts test-only, read-only evidence from draft PR #22. The exact tested head `d9de60b12c8c04c26c3f9416c922bc9ab9faea1e` and the post-merge commit `55165b4a19d1ed4853da3a8f09b579d00e6cc53a` have the same change set relative to their common base; only test and workflow files changed. The installed runtime observer, production configuration and launch files are unchanged. PR #22 remains a draft; cancellation and moving-goal integration are outside this evidence.
+
+| Recorded check | Result | Scope |
+| --- | --- | --- |
+| [Read-only diagnostic](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53030584023) | 2/2 fixed independent trials passed | Both stationary read-only observers reported current lifecycle and source/receipt evidence; independent ground truth remained stationary. |
+| [Stationary baseline](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53030583927) | 2/2 fixed independent trials passed | Original strict stationary readiness checks and explicitly requested no-motion localization updates. |
+| [Post-merge regular CI](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53041378410) | 156 passed, 1 skipped; 39 colcon result entries; 6/6 CTest | Offline software verification and ROS 2 build; not a fresh Gazebo run. |
+
+The fixed trials use isolated, staged simulation copies with the motion bridge removed. No action client or goal is created by the extracted observer, no nonzero command or movement was observed, and owned process groups were cleaned up. The moving gate deliberately remained false. The two no-motion updates are explicitly requested; responsiveness to those requests is not proof of continuous passive localization. See [read-only evidence protocol](../test/stationary_ci/READ_ONLY_EVIDENCE.md) for the extraction boundary. Earlier failed and experimental runs remain recorded in their original pull requests and logs.
+
+These outcomes establish bounded stationary evidence only. They do not establish navigation performance, real cancellation, moving-goal behavior, barrier compliance, safety certification, hardware transfer or production readiness.

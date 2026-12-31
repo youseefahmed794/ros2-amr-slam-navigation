@@ -8,7 +8,9 @@ the controller is Regulated Pure Pursuit.
 
 ## Recorded validation
 
-**Latest main software verification (2026-12-31):** [GitHub Actions run 52986341086](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/52986341086) on merged commit `eff1e3fd2a4b72fff9c2996d3e740a1ba157c33e` passed 45 standalone pytest tests, the colcon build, and all six CTest targets. The colcon result reported 39 test entries, zero errors, failures or skips; these counts overlap, not an additive total. The suite includes the read-only archive arithmetic checks. This CI did not launch Gazebo/RViz, add a new navigation trial or validate hardware.
+**Latest main software verification (2026-12-31):** [GitHub Actions run 53041378410](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53041378410) on merged commit `55165b4a19d1ed4853da3a8f09b579d00e6cc53a` passed 156 standalone pytest tests (one skipped), the colcon build and all six CTest targets. The colcon result reported 39 test entries, zero errors, failures or skips; counts overlap and are not an additive total. This regular CI did not launch Gazebo/RViz or validate motion or hardware.
+
+**Separate stationary simulation evidence:** [PR #23 read-only diagnostic](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53030584023) passed both independent stationary Jazzy/Gazebo trials on the tested PR head; the [baseline](https://github.com/youseefahmed794/ros2-amr-slam-navigation/actions/runs/53030583927) also passed both replicates. The exact diagnostic patch was subsequently merged without changes to installed runtime code, launch files or production configuration. These are stationary readiness observations with no goals or actuation, not a motion, cancellation, continuous localization or hardware benchmark. See [the verification guide](docs/VERIFICATION.md#7-stationary-read-only-simulation-evidence) for the scope and links.
 
 Historical local validation on 2026-11-22:
 - Runtime snapshot: Build and 19 Python tests passed.
