@@ -12,6 +12,9 @@ def probe(output, plan):
     from .runtime_validation import (
         LIMITS, evaluate_navigation_result, make_plan, write_json,
     )
+    from .runtime_guard_contract import readiness, LIFECYCLE, SECOND
+    from .runtime_guard_adapter import Witness, source_ns, observe_action
+    from rclpy.action.graph import get_action_server_names_and_types_by_node
     validated = make_plan(
         plan["case"], plan["ros_domain_id"], plan["gz_partition"],
         plan["startup_seconds"], plan["goal_timeout_seconds"],
@@ -33,6 +36,7 @@ def probe(output, plan):
     node = rclpy.create_node('nav2_readiness_observer')
     buffer = Buffer()
     listener = TransformListener(buffer,node)
+    witness = Witness()
     data = {'counts':{},'scan_frames':[],'scan_has_valid_range':False,
             'lifecycle_latest':{},'lifecycle_history':{},'footprints':{},
             'maximum_abs_cmd_vel':0.0,'nonzero_cmd_vel_messages':0}
@@ -48,21 +52,31 @@ def probe(output, plan):
     def pose(msg):
         p,q = msg.position,msg.orientation
         return [p.x,p.y,math.atan2(2*(q.w*q.z+q.x*q.y),1-2*(q.y*q.y+q.z*q.z))]
+    def valid_pose(msg):
+        p,q=msg.position,msg.orientation
+        values=(p.x,p.y,p.z,q.x,q.y,q.z,q.w)
+        return all(math.isfinite(v) for v in values) and abs(math.hypot(q.x,q.y,q.z,q.w)-1.0)<=.001
+    def observe_sample(name,header,valid):
+        witness.sample(name,source_ns(header),time.monotonic_ns(),valid)
     def clock_cb(msg):
         count('clock')
-        value = msg.clock.sec*1000000000+msg.clock.nanosec
-        now = time.monotonic()
+        previous=witness.clock
+        witness.clock_sample(source_ns(msg.clock),time.monotonic_ns())
+        if witness.clock is previous or witness.clock is None:return
+        now=witness.clock.receipt/SECOND
+        value=witness.clock.source
         if clock_ns[0] is None:
-            clock_ns[0] = value
-            first_clock_wall[0] = now
-        clock_ns[1] = value
-        last_clock_wall[0] = now
+            clock_ns[0]=value
+            first_clock_wall[0]=now
+        clock_ns[1]=value
+        last_clock_wall[0]=now
     def scan_cb(msg):
         count('scan')
         received['scan'] = time.monotonic()
         last_scan[0] = msg.header
         valid = [x for x in msg.ranges if math.isfinite(x) and msg.range_min<=x<=msg.range_max]
         data['last_minimum_scan_range'] = min(valid) if valid else None
+        observe_sample('scan',msg.header,bool(valid))
         if msg.header.frame_id not in data['scan_frames']:
             data['scan_frames'].append(msg.header.frame_id)
         data['scan_has_valid_range'] |= any(math.isfinite(x) and msg.range_min<=x<=msg.range_max for x in msg.ranges)
@@ -70,15 +84,24 @@ def probe(output, plan):
         count('wheel_odom')
         received['wheel_odom'] = time.monotonic()
         poses['odom'] = pose(msg.pose.pose)
+        observe_sample('wheel_odom',msg.header,valid_pose(msg.pose.pose))
     def truth_cb(msg):
         count('ground_truth')
         received['ground_truth'] = time.monotonic()
         poses['ground_truth'] = pose(msg.pose.pose)
         data['truth_speed'] = [math.hypot(msg.twist.twist.linear.x, msg.twist.twist.linear.y), abs(msg.twist.twist.angular.z)]
+        receipt=time.monotonic_ns()
+        valid=valid_pose(msg.pose.pose) and all(math.isfinite(x) for x in data['truth_speed'])
+        witness.sample('ground_truth',source_ns(msg.header),receipt,valid)
+        witness.collect_truth(source_ns(msg.header),receipt,tuple(data['truth_speed']))
     def amcl_cb(msg):
         count('amcl_pose')
         poses['amcl'] = pose(msg.pose.pose)
-        data['amcl_covariance_xy_yaw'] = [msg.pose.covariance[i] for i in (0,7,35)]
+        cov=msg.pose.covariance
+        data['amcl_covariance_xy_yaw']=[cov[i] for i in (0,7,35)] if len(cov)==36 else []
+        valid=(msg.header.frame_id=='map' and valid_pose(msg.pose.pose) and len(cov)==36
+               and all(math.isfinite(v) for v in cov) and all(cov[i]>=0 for i in (0,7,35)))
+        observe_sample('amcl_pose',msg.header,valid)
     def grid_cb(name,msg):
         count(name)
         data[name] = {'frame':msg.header.frame_id,'size':[msg.info.width,msg.info.height],
@@ -89,14 +112,18 @@ def probe(output, plan):
     def cmd_cb(msg):
         count('cmd_vel')
         data['last_command'] = [msg.linear.x, msg.angular.z]
-        value = max(abs(msg.linear.x),abs(msg.linear.y),abs(msg.angular.z))
+        witness.collect_command(time.monotonic_ns(),(
+            max(abs(msg.linear.x),abs(msg.linear.y),abs(msg.linear.z)),
+            max(abs(msg.angular.x),abs(msg.angular.y),abs(msg.angular.z))))
+        value = max(abs(msg.linear.x),abs(msg.linear.y),abs(msg.linear.z),abs(msg.angular.x),abs(msg.angular.y),abs(msg.angular.z))
         data['maximum_abs_cmd_vel'] = max(data['maximum_abs_cmd_vel'],value)
         data['nonzero_cmd_vel_messages'] += int(value>1e-6)
     def imu_cb(msg):
         count('imu')
         q = msg.orientation
         norm = math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)
-        if norm>1e-8:
+        observe_sample('imu',msg.header,math.isfinite(norm) and abs(norm-1.0)<=.001)
+        if norm>1e-8 and math.isfinite(norm):
             received['imu'] = time.monotonic()
             x,y,z,w = q.x/norm,q.y/norm,q.z/norm,q.w/norm
             data['last_roll_deg'] = math.degrees(math.atan2(2*(w*x+y*z),1-2*(x*x+y*y)))
@@ -117,9 +144,7 @@ def probe(output, plan):
     for name in ['local_costmap','global_costmap']:
         sub(PolygonStamped,'/'+name+'/published_footprint',lambda msg,name=name:footprint_cb(name,msg))
     sub(Twist,'/cmd_vel',cmd_cb)
-    names = ['map_server','amcl','controller_server','planner_server','behavior_server',
-             'bt_navigator','smoother_server','waypoint_follower','velocity_smoother',
-             'local_costmap/local_costmap','global_costmap/global_costmap']
+    names = LIFECYCLE
     clients = {name:node.create_client(GetState,'/'+name+'/get_state') for name in names}
     pending = {}
     next_query = 0.0
@@ -127,27 +152,53 @@ def probe(output, plan):
     planner = ActionClient(node,ComputePathToPose,'/compute_path_to_pose')
     start = time.monotonic()
     next_progress = 15.0
+    def poll_lifecycle():
+        nonlocal next_query
+        elapsed=time.monotonic()-start
+        now=time.monotonic_ns()
+        for name,(future,requested) in list(pending.items()):
+            if future.done():
+                try:
+                    response=future.result().current_state
+                    state=[response.id,response.label]
+                    witness.lifecycle_reply(name,response.id,response.label,requested,now)
+                    data['lifecycle_latest'][name]=state
+                    history=data['lifecycle_history'].setdefault(name,[])
+                    if not history or history[-1]['state']!=state:
+                        history.append({'elapsed_wall_s':elapsed,'state':state})
+                except Exception as exc:
+                    witness.lifecycle.pop(name,None)
+                    witness.pending.discard(name)
+                    data['lifecycle_latest'].pop(name,None)
+                    data.setdefault('lifecycle_query_errors',{})[name]=str(exc)
+                del pending[name]
+        if elapsed>=next_query:
+            for name,client in clients.items():
+                if (elapsed>=8.0 or name in ('map_server','amcl')) and name not in pending and client.service_is_ready():
+                    requested=time.monotonic_ns()
+                    pending[name]=(client.call_async(GetState.Request()),requested)
+                    witness.pending.add(name)
+            next_query=elapsed+.5
+    def pump():
+        rclpy.spin_once(node,timeout_sec=.05)
+        poll_lifecycle()
+    def endpoints_current():
+        expected={'/navigate_to_pose':('bt_navigator','/','nav2_msgs/action/NavigateToPose'),
+                  '/compute_path_to_pose':('planner_server','/','nav2_msgs/action/ComputePathToPose')}
+        try:
+            nodes=node.get_node_names_and_namespaces()
+            seen={key:[] for key in expected}
+            for name,namespace in set(nodes):
+                for action,types in get_action_server_names_and_types_by_node(node,name,namespace):
+                    if action in seen:seen[action].append((name,namespace,tuple(types)))
+            return all(seen[k]==[(v[0],v[1],(v[2],))] and nodes.count((v[0],v[1]))==1
+                       for k,v in expected.items())
+        except Exception:
+            return False
     try:
         while time.monotonic()-start<plan['startup_seconds']:
-            rclpy.spin_once(node,timeout_sec=0.1)
-            elapsed = time.monotonic()-start
-            for name,future in list(pending.items()):
-                if future.done():
-                    try:
-                        response = future.result().current_state
-                        state = [response.id,response.label]
-                        data['lifecycle_latest'][name] = state
-                        history = data['lifecycle_history'].setdefault(name,[])
-                        if not history or history[-1]['state']!=state:
-                            history.append({'elapsed_wall_s':elapsed,'state':state})
-                    except Exception as exc:
-                        data.setdefault('lifecycle_query_errors',{})[name] = str(exc)
-                    del pending[name]
-            if elapsed>=next_query:
-                for name,client in clients.items():
-                    if name not in pending and client.service_is_ready():
-                        pending[name] = client.call_async(GetState.Request())
-                next_query = elapsed+2.0
+            pump()
+            elapsed=time.monotonic()-start
             if elapsed>=next_progress:
                 active = [name for name,state in data['lifecycle_latest'].items() if state==[3,'active']]
                 print('NAV2_READINESS_PROGRESS_SECONDS:',round(elapsed,1),'ACTIVE_NODES:',active,flush=True)
@@ -187,7 +238,14 @@ def probe(output, plan):
             'controller_and_behaviors_feed_velocity_smoother':{'controller_server','behavior_server'}.issubset(raw_publishers) and 'velocity_smoother' in raw_subscribers,
             'no_nonzero_commands_seen':data['nonzero_cmd_vel_messages']==0,
         }
-        data['readiness_all_checks_passed'] = all(data['checks'].values())
+        now=time.monotonic_ns()
+        guard_checks=readiness(now,witness.previous_clock,witness.clock,
+                               witness.effective_lifecycle(),witness.streams,
+                               endpoints_current(),all(data['checks'].values()))
+        guard_checks['no_clock_fault']=not witness.clock_fault
+        guard_checks['no_invalid_stream']=not witness.stream_faults
+        data['current_readiness_contract']=guard_checks
+        data['readiness_all_checks_passed'] = all(data['checks'].values()) and all(guard_checks.values())
         data['readiness_checks_before_goal'] = dict(data['checks'])
         data['observation_wall_seconds'] = time.monotonic()-start
         if clock_ns[0] is not None and last_clock_wall[0]>first_clock_wall[0]:
@@ -199,19 +257,12 @@ def probe(output, plan):
         data['navigation_result'] = report
         data['no_navigation_goal_sent'] = True
 
-        def wait_future(future, seconds):
-            end = time.monotonic()+seconds
-            while not future.done() and time.monotonic()<end:
-                rclpy.spin_once(node, timeout_sec=0.1)
-            return future.result() if future.done() else None
-
         def safety_problem():
             now = time.monotonic()
-            if last_clock_wall[0] is None or now-last_clock_wall[0]>LIMITS['freshness_wall_s']:
-                return 'clock data is stale'
-            if any(now-received.get(k,-1e9)>LIMITS['freshness_wall_s']
-                   for k in ('scan','wheel_odom','ground_truth','imu')):
-                return 'sensor data older than one wall-clock second'
+            if not witness.current_streams(time.monotonic_ns(),('scan','wheel_odom','ground_truth','imu')):
+                return 'clock or sensor source/receipt evidence stale or invalid'
+            if not witness.lifecycle_current(time.monotonic_ns(),names):
+                return 'current lifecycle evidence unavailable'
             if abs(data.get('last_pitch_deg',90))>LIMITS['max_tilt_deg'] or abs(data.get('last_roll_deg',90))>LIMITS['max_tilt_deg']:
                 return 'tilt exceeds five degrees'
             if data.get('last_minimum_scan_range') is None or data['last_minimum_scan_range']<=LIMITS['clearance_m']:
@@ -240,35 +291,27 @@ def probe(output, plan):
                 goal.pose.pose.position.y = target[1]
                 goal.pose.pose.orientation.z = math.sin(target[2]/2.0)
                 goal.pose.pose.orientation.w = math.cos(target[2]/2.0)
-                report['request_sent'] = True
-                data['no_navigation_goal_sent'] = False
-                handle = wait_future(navigate.send_goal_async(goal),10.0)
-                report['accepted'] = bool(handle and handle.accepted)
-                if handle and handle.accepted:
-                    future = handle.get_result_async()
-                    deadline = time.monotonic()+plan['goal_timeout_seconds']
-                    while not future.done() and time.monotonic()<deadline:
-                        rclpy.spin_once(node,timeout_sec=0.1)
-                        problem = safety_problem()
-                        if problem:
-                            report['safety_abort'] = problem
-                            break
-                    if not future.done() or report['safety_abort']:
-                        report['cancel_requested'] = True
-                        if report['safety_abort'] is None:
-                            report['safety_abort'] = 'navigation deadline exceeded'
-                        acknowledgement = wait_future(handle.cancel_goal_async(),5.0)
-                        report['cancel_acknowledged'] = acknowledgement is not None
-                    result = wait_future(future,5.0)
-                    if result is not None:
-                        report['status'] = result.status
-                        report['error_code'] = getattr(result.result,'error_code',None)
-                        report['error_msg'] = getattr(result.result,'error_msg','')
-                    end = time.monotonic()+2.0
-                    while time.monotonic()<end:
-                        rclpy.spin_once(node,timeout_sec=0.1)
-                else:
-                    report['error'] = 'goal rejected or acceptance response timed out'
+                def send_time_problem():
+                    current=readiness(time.monotonic_ns(),witness.previous_clock,witness.clock,
+                                      witness.effective_lifecycle(),witness.streams,
+                                      endpoints_current(),all(data['checks'].values()))
+                    if not all(current.values()) or witness.clock_fault or witness.stream_faults:
+                        return 'send-time readiness changed'
+                    return None
+                report.update(observe_action(lambda:navigate.send_goal_async(goal),pump,
+                                             safety_problem,time.monotonic_ns,
+                                             int(plan['goal_timeout_seconds']*SECOND),send_time_problem))
+                data['no_navigation_goal_sent'] = not report['request_sent']
+                terminal=report.get('terminal_receipt_ns')
+                if terminal is not None:
+                    witness.record_stop=True
+                    end_ns=time.monotonic_ns()+3*SECOND
+                    while time.monotonic_ns()<end_ns:
+                        pump()
+                        problem=safety_problem()
+                        if problem and report['safety_abort'] is None:report['safety_abort']=problem
+                    witness.record_stop=False
+                    report['stop_observation']=witness.stop_report(terminal,time.monotonic_ns(),LIMITS)
 
             final_truth = poses.get('ground_truth')
             report['initial_ground_truth'] = initial_truth
@@ -287,6 +330,9 @@ def probe(output, plan):
                 last_command=data.get('last_command'),
                 truth_speed=data.get('truth_speed'),
             ))
+            report['evaluation_checks']['normal_terminal_verified']=report.get('normal_terminal_verified') is True
+            report['evaluation_checks']['observed_stop_hold']=report.get('stop_observation',{}).get('observed_stop') is True
+            report['passed']=all(report['evaluation_checks'].values())
         else:
             report['error'] = 'readiness failed; no goal sent'
 
