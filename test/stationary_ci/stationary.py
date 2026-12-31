@@ -83,6 +83,10 @@ class AmclDiagnostic:
         self.latest=None
         self.first_source_ns=None
         self.last_source_ns=None
+        self.planar_first=None
+        self.planar_latest=None
+        self.planar_min=dict.fromkeys(("x_m2","y_m2","yaw_rad2"))
+        self.planar_negative=dict.fromkeys(self.planar_min,0)
 
     def observe(self,m):
         self.messages+=1
@@ -104,6 +108,24 @@ class AmclDiagnostic:
             if value is False:self.failed[key]+=1
             elif value is None:self.not_assessed[key]+=1
         self.latest={"valid":ok,"predicates":checks}
+        # Observation only; preserve the original predicates and motion gate.
+        try:
+            c=m.pose.covariance
+            if len(c)==36:
+                values={key:float(c[index]) for key,index in
+                        zip(self.planar_min,(0,7,35))}
+                snapshot={key:(v if math.isfinite(v) else
+                           ("NaN" if math.isnan(v) else ("+Inf" if v>0 else "-Inf")))
+                          for key,v in values.items()}
+                if self.planar_first is None:self.planar_first=snapshot.copy()
+                self.planar_latest=snapshot
+                for key,v in values.items():
+                    if math.isfinite(v):
+                        old=self.planar_min[key]
+                        self.planar_min[key]=v if old is None else min(old,v)
+                        self.planar_negative[key]+=int(v<0)
+        except (AttributeError,TypeError,ValueError,OverflowError,IndexError):
+            pass
         try:
             sec=m.header.stamp.sec; ns=m.header.stamp.nanosec
             if type(sec) is int and type(ns) is int and 0<=ns<1_000_000_000:
@@ -120,6 +142,10 @@ class AmclDiagnostic:
                 "predicate_false_counts":self.failed.copy(),
                 "predicate_not_assessed_counts":self.not_assessed.copy(),
                 "diagnostic_exceptions":self.exceptions,"latest":self.latest,
+                "first_planar_covariance":self.planar_first,
+                "latest_planar_covariance":self.planar_latest,
+                "min_finite_planar_covariance":self.planar_min.copy(),
+                "negative_finite_planar_counts":self.planar_negative.copy(),
                 "first_source_ros_ns":self.first_source_ns,"last_source_ros_ns":self.last_source_ns}
 
 def offered_qos_diagnostic(node):
