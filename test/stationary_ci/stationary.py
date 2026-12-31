@@ -22,6 +22,13 @@ def planning_enabled():
         raise RuntimeError("planning diagnostic restricted to disposable GitHub CI")
     return flag=="1"
 
+def guard_readiness_enabled():
+    flag=os.environ.get("WAREHOUSE_GUARD_READINESS","0")
+    if flag not in ("0","1"):raise RuntimeError("invalid guard-readiness flag")
+    if flag=="1" and (os.environ.get("GITHUB_ACTIONS")!="true" or planning_enabled()):
+        raise RuntimeError("guard-readiness requires isolated CI with planning disabled")
+    return flag=="1"
+
 def strip_motion_bridge(path):
     """Mutate staged disposable copy only. Refuse unknown direction/topic."""
     import yaml
@@ -120,7 +127,8 @@ class BoundedLifecyclePoller:
             if pending is not None and pending["future"].done():
                 response=pending["future"].result()
                 state=response.current_state.label if response else "unknown"
-                self.last[n]={"state":state,"request_ns":pending["request_ns"],
+                self.last[n]={"state":state,"state_id":getattr(response.current_state,"id",None) if response else None,
+                              "request_ns":pending["request_ns"],
                               "processed_ns":now}
                 self.timeline.response(n,state)
                 del self.pending[n]
@@ -819,7 +827,7 @@ def observe(out):
     from rclpy.qos import QoSProfile,ReliabilityPolicy,DurabilityPolicy
     from rclpy.action.graph import get_action_names_and_types
     from rosgraph_msgs.msg import Clock
-    from sensor_msgs.msg import LaserScan
+    from sensor_msgs.msg import LaserScan,Imu
     from nav_msgs.msg import Odometry,OccupancyGrid
     from nav2_msgs.msg import ParticleCloud
     from geometry_msgs.msg import PoseWithCovarianceStamped,Twist
@@ -827,7 +835,17 @@ def observe(out):
     from std_srvs.srv import Empty
     from tf2_ros import Buffer,TransformListener
     verify_prior_environment()
-    plan_probe=None
+    plan_probe=None;guard_probe=None
+    polled_nodes=EXPECTED_NODES
+    if guard_readiness_enabled():
+        from ament_index_python.packages import get_package_share_directory
+        from amr_slam_navigation.runtime_guard_contract import LIFECYCLE
+        from guard_readiness_probe import GuardReadinessProbe,valid_pose
+        from rclpy.action.graph import get_action_server_names_and_types_by_node
+        bridge_path=Path(get_package_share_directory("amr_slam_navigation"))/"config/gazebo_bridge.yaml"
+        verify_bridge(bridge_path)
+        guard_probe=GuardReadinessProbe()
+        polled_nodes=set(LIFECYCLE)
     if planning_enabled():
         from ament_index_python.packages import get_package_share_directory
         verify_bridge(Path(get_package_share_directory("amr_slam_navigation"))/"config/gazebo_bridge.yaml")
@@ -836,14 +854,14 @@ def observe(out):
         from rclpy.action.graph import get_action_server_names_and_types_by_node
         from nav2_msgs.action import ComputePathToPose
         plan_probe=PlanningProbe()
-    report={"mode":"actual_stationary_gazebo_planning_only" if plan_probe is not None else "actual_stationary_gazebo_readiness_no_goal","passed":False,
+    report={"mode":"actual_stationary_guard_readiness" if guard_probe is not None else ("actual_stationary_gazebo_planning_only" if plan_probe is not None else "actual_stationary_gazebo_readiness_no_goal"),"passed":False,
             "thresholds":{"max_stationary_drift_m":MAX_STATIONARY_DRIFT_M,"wall_seconds":RUN_SECONDS}}
     node=None
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
     particle_diagnostic=ParticleCloudDiagnostic()
     positive_prior=PositivePriorExperiment()
     freshness=StationaryFreshnessExperiment(phase_guard=True)
-    lifecycle_timeline=LifecycleTimeline(EXPECTED_NODES)
+    lifecycle_timeline=LifecycleTimeline(polled_nodes)
     lifecycle_poller=None
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
@@ -855,21 +873,27 @@ def observe(out):
         nonzero=[False];map_snapshot=[None]
         def clock_cb(m):
             positive_prior.clock_seen(m)
+            if guard_probe:guard_probe.clock_seen(m)
             t=m.clock.sec+m.clock.nanosec/1e9
             if not clock:clock.extend([t,t])
             else:clock[1]=t
         def gt_cb(m):
+            if guard_probe:
+                speed=(m.twist.twist.linear.x,m.twist.twist.linear.y,m.twist.twist.angular.z)
+                guard_probe.sample("ground_truth",m.header,valid_pose(m.pose.pose) and all(math.isfinite(v) for v in speed))
             p=m.pose.pose.position
             if not all(math.isfinite(v) for v in (p.x,p.y,p.z)):return
             if not gt:gt.extend([p.x,p.y,0.,0])
             gt[2]=max(gt[2],math.hypot(p.x-gt[0],p.y-gt[1]));gt[3]+=1
         def scan_cb(m):
             valid["scan"]=bool(m.ranges and any(math.isfinite(v) and m.range_min<=v<=m.range_max for v in m.ranges))
+            if guard_probe:guard_probe.sample("scan",m.header,valid["scan"])
             positive_prior.scan_seen(m,valid["scan"])
             freshness.scan_seen(m,valid["scan"])
         def odom_cb(m):
             p=m.pose.pose.position
             valid["wheel_odom"]=all(math.isfinite(v) for v in (p.x,p.y,p.z))
+            if guard_probe:guard_probe.sample("wheel_odom",m.header,valid_pose(m.pose.pose))
         def amcl_cb(m):
             amcl_live.observe(m)
             particle_diagnostic.observe_pose(m)
@@ -878,6 +902,7 @@ def observe(out):
                 all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
                 abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001 and
                 min(c[0],c[7],c[35])>=0)
+            if guard_probe:guard_probe.sample("amcl_pose",m.header,valid["amcl"])
             positive_prior.pose_seen(m,valid["amcl"])
             freshness.pose_seen(m,valid["amcl"])
         def map_cb(m):
@@ -899,11 +924,13 @@ def observe(out):
         node.create_subscription(PoseWithCovarianceStamped,"/amcl_pose",amcl_latched.observe,mapq)
         node.create_subscription(OccupancyGrid,"/map",map_cb,mapq)
         node.create_subscription(Twist,"/cmd_vel",twist_cb,qos)
+        if guard_probe:node.create_subscription(Imu,"/imu/data",guard_probe.imu_seen,qos)
         tf=Buffer();listener=TransformListener(tf,node)
-        clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in EXPECTED_NODES}
+        clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in (sorted(polled_nodes) if guard_probe else polled_nodes)}
+        quiet_nodes=(polled_nodes-{"map_server","amcl"}) if guard_probe else NAVIGATION_STARTUP_QUIET_NODES
         lifecycle_poller=BoundedLifecyclePoller(clients,GetState.Request,lifecycle_timeline,
             defer_ns_by_node={n:navigation_startup_deferral_ns(os.environ.get("NAV_DIAGNOSTIC_QUIET_S","8"))
-                              for n in NAVIGATION_STARTUP_QUIET_NODES})
+                              for n in quiet_nodes})
         states={};deadline=time.monotonic()+RUN_SECONDS-5;stable_since=None
         while time.monotonic()<deadline:
             rclpy.spin_once(node,timeout_sec=.1)
@@ -944,7 +971,7 @@ def observe(out):
             else:stable_since=None
             if freshness.phase!="startup":
                 fresh_tf=False
-                if (freshness.phase in ("passive","request_ready","between","await_epoch") or (plan_probe is not None and freshness.completed)) and positive_prior.scan_ns is not None and positive_prior.scan_frame:
+                if (freshness.phase in ("passive","request_ready","between","await_epoch") or ((plan_probe is not None or guard_probe is not None) and freshness.completed)) and positive_prior.scan_ns is not None and positive_prior.scan_frame:
                     try:
                         scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
                         fresh_tf=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
@@ -953,6 +980,13 @@ def observe(out):
                     positive_prior.fresh(time.monotonic_ns()),fresh_tf,ready)
                 if freshness.phase=="failed":break
                 if freshness.completed:
+                    if guard_probe is not None:
+                        now=time.monotonic_ns()
+                        guard_probe.step(node,get_action_server_names_and_types_by_node,lifecycle_poller,ready,
+                            positive_prior.fresh(now) and fresh_tf,freshness.fresh(positive_prior.clock_ns,now),
+                            lambda:verify_bridge(bridge_path),now)
+                        if guard_probe.phase in ("done","failed"):break
+                        continue
                     if plan_probe is None:break
                     start_xy=None
                     try:
@@ -982,7 +1016,8 @@ def observe(out):
         report["lifecycle_timeline"]=lifecycle_timeline.report()
         report["bounded_lifecycle_polling"]=lifecycle_poller.report() if lifecycle_poller else {"unavailable":True}
         report["planning_only_experiment"]=plan_probe.report if plan_probe is not None else {"enabled":False}
-        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed and (plan_probe is None or plan_probe.report["passed"]))
+        report["guard_readiness_experiment"]=guard_probe.report if guard_probe is not None else {"enabled":False}
+        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed and (plan_probe is None or plan_probe.report["passed"]) and (guard_probe is None or guard_probe.report["passed"]))
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -992,6 +1027,7 @@ def observe(out):
 def run(out):
     verify_prior_environment()
     planning_enabled()
+    guard_readiness_enabled()
     from ament_index_python.packages import get_package_share_directory
     share=Path(get_package_share_directory("amr_slam_navigation"))
     verify_bridge(share/"config/gazebo_bridge.yaml")
