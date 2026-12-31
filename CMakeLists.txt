@@ -28,6 +28,7 @@ install(PROGRAMS
   scripts/run_waypoint_mission.py
   scripts/benchmark_navigation.py
   scripts/map_saver.py
+  scripts/run_runtime_validation.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -43,6 +44,9 @@ if(BUILD_TESTING)
   ament_add_pytest_test(test_config test/test_config.py)
   ament_add_pytest_test(test_waypoint test/test_waypoint_logic.py)
   ament_add_pytest_test(test_benchmarks test/test_benchmarks.py)
+  ament_add_pytest_test(test_robot_support test/test_robot_support.py)
+  ament_add_pytest_test(test_runtime_validation test/test_runtime_validation.py)
+  ament_add_pytest_test(test_runtime_processes test/test_runtime_processes.py)
 endif()
 
 ament_package()

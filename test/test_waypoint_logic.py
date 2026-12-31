@@ -133,3 +133,28 @@ def test_summarize_results_valid():
     assert summary['localization_rmse_m']['max'] == 0.06
     # Total distance: 8.5 + 11.2 = 19.7
     assert pytest.approx(summary['path_length_m']['total'], abs=1e-3) == 19.7
+
+
+def test_select_pose_source_and_extract_pose_tuple():
+    from types import SimpleNamespace
+    from amr_slam_navigation.waypoints import extract_pose_tuple, select_pose_source
+
+    assert select_pose_source(True, '/amcl_pose') == ('/amcl_pose', 'map (amcl)')
+    assert select_pose_source(False, '/amcl_pose') == ('/wheel_odom', 'odom (wheel_odom)')
+    assert select_pose_source(False, '/custom_odom') == ('/custom_odom', 'odom (wheel_odom)')
+
+    msg = SimpleNamespace(
+        header=SimpleNamespace(stamp=SimpleNamespace(sec=12, nanosec=500_000_000)),
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=1.5, y=-0.75, z=0.0),
+                orientation=DummyQuat(0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4)),
+            )
+        ),
+    )
+    x, y, yaw, stamp = extract_pose_tuple(msg)
+    assert pytest.approx(x) == 1.5
+    assert pytest.approx(y) == -0.75
+    assert pytest.approx(yaw, abs=1e-5) == math.pi / 2
+    assert pytest.approx(stamp) == 12.5
+

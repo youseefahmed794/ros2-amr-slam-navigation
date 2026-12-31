@@ -1,0 +1,396 @@
+{
+  "schema_version": 1,
+  "runtime_source_commit": "9dba2607ad05207ef997bc340ceb45bfaa69d371",
+  "post_run_runtime_integrity_check": {
+    "runtime_runner.py": "29ccaeb71ac138d5b263de60db65fe6d1beab7634271748e82b768b56fa2706b",
+    "runtime_execution.py": "7a323e4e2dc2d1afa33dfa0d6cf16068ddc74785e7d693637ef4e2db5c00c83a",
+    "runtime_observer.py": "bc8eb2515172829041137af3c195bbc060cc681b6bb3a01788fcc86eee14f7ad",
+    "runtime_validation.py": "6ed037d19cc47327d857fbd945b67460db7caa191c76770abdd1c3fbe42d52d2"
+  },
+  "recorded_attempts": [
+    {
+      "attempt": "straight_startup75",
+      "case": "straight",
+      "startup_seconds": 75.0,
+      "goal_timeout_seconds": 60.0,
+      "target_map_pose": [
+        2.5,
+        0.0,
+        0.0
+      ],
+      "limits": {
+        "angular_stop_rad_s": 0.05,
+        "clearance_m": 0.6,
+        "command_abs": 0.001,
+        "freshness_wall_s": 1.0,
+        "linear_stop_m_s": 0.02,
+        "max_tf_delta_s": 0.5,
+        "max_tilt_deg": 5.0,
+        "minimum_displacement_m": 0.5,
+        "position_m": 0.25,
+        "yaw_rad": 0.3
+      },
+      "passed": false,
+      "readiness_checks_before_goal": {
+        "all_lifecycle_nodes_active": false,
+        "both_action_servers_ready": true,
+        "both_footprints_published": false,
+        "bridge_subscribes_to_smoothed_command": true,
+        "clock_advancing": false,
+        "controller_and_behaviors_feed_velocity_smoother": true,
+        "initial_localization_position_within_0_25_m": false,
+        "initial_localization_yaw_within_0_25_rad": false,
+        "map_and_both_costmaps_received": false,
+        "no_nonzero_commands_seen": true,
+        "smoothed_command_is_only_cmd_vel_publisher": true,
+        "tf_chain_available": false,
+        "valid_lidar_received": false
+      },
+      "navigation_result": {
+        "accepted": false,
+        "error": "readiness failed; no goal sent",
+        "passed": false,
+        "request_sent": false,
+        "safety_abort": null,
+        "target_map_pose": [
+          2.5,
+          0.0,
+          0.0
+        ]
+      },
+      "cleanup_passed": true,
+      "observed_clock_to_wall_ratio": null,
+      "source_observation_sha256": "586a69327befa54534344ce5dd81b3c564ea64e5ff98e9935ab38ce8a11f3843",
+      "source_result_sha256": "00bdad1b7eb58e3f2940c809c2de565cc409f2e07b6d75ec33eee8e8940ec21b"
+    },
+    {
+      "attempt": "straight_startup150",
+      "case": "straight",
+      "startup_seconds": 150.0,
+      "goal_timeout_seconds": 60.0,
+      "target_map_pose": [
+        2.5,
+        0.0,
+        0.0
+      ],
+      "limits": {
+        "angular_stop_rad_s": 0.05,
+        "clearance_m": 0.6,
+        "command_abs": 0.001,
+        "freshness_wall_s": 1.0,
+        "linear_stop_m_s": 0.02,
+        "max_tf_delta_s": 0.5,
+        "max_tilt_deg": 5.0,
+        "minimum_displacement_m": 0.5,
+        "position_m": 0.25,
+        "yaw_rad": 0.3
+      },
+      "passed": true,
+      "readiness_checks_before_goal": {
+        "all_lifecycle_nodes_active": true,
+        "both_action_servers_ready": true,
+        "both_footprints_published": true,
+        "bridge_subscribes_to_smoothed_command": true,
+        "clock_advancing": true,
+        "controller_and_behaviors_feed_velocity_smoother": true,
+        "initial_localization_position_within_0_25_m": true,
+        "initial_localization_yaw_within_0_25_rad": true,
+        "map_and_both_costmaps_received": true,
+        "no_nonzero_commands_seen": true,
+        "smoothed_command_is_only_cmd_vel_publisher": true,
+        "tf_chain_available": true,
+        "valid_lidar_received": true
+      },
+      "navigation_result": {
+        "accepted": true,
+        "displacement_m": 0.8083911343243169,
+        "error_code": 0,
+        "error_msg": "",
+        "evaluation_checks": {
+          "action_succeeded": true,
+          "finite_measurements": true,
+          "no_safety_abort": true,
+          "physically_stopped": true,
+          "position_within_threshold": true,
+          "sufficient_displacement": true,
+          "yaw_within_threshold": true,
+          "zero_command": true
+        },
+        "final_ground_truth": [
+          2.308390843157637,
+          0.0006861125428964318,
+          0.011090626164700074
+        ],
+        "final_position_error_m": 0.1916103852515899,
+        "final_truth_speed": [
+          0.0,
+          0.0
+        ],
+        "final_yaw_error_rad": 0.011090626164700074,
+        "initial_ground_truth": [
+          1.4999999999983804,
+          -9.364558862991238e-19,
+          4.2999072669187265e-18
+        ],
+        "last_command": [
+          0.0,
+          0.0
+        ],
+        "passed": true,
+        "request_sent": true,
+        "safety_abort": null,
+        "status": 4,
+        "target_map_pose": [
+          2.5,
+          0.0,
+          0.0
+        ]
+      },
+      "cleanup_passed": true,
+      "observed_clock_to_wall_ratio": 0.7777988125052204,
+      "source_observation_sha256": "590f6cb3e35019e3e62d789d23ab8b36bafb472d340149c7ea404ee773370759",
+      "source_result_sha256": "52ee33c3163624bd492dc211fcccc40744ac6fde8860ed683c0b4763487b07a9"
+    },
+    {
+      "attempt": "positive_turn_startup150",
+      "case": "positive_turn",
+      "startup_seconds": 150.0,
+      "goal_timeout_seconds": 60.0,
+      "target_map_pose": [
+        2.5,
+        1.0,
+        1.5707963267948966
+      ],
+      "limits": {
+        "angular_stop_rad_s": 0.05,
+        "clearance_m": 0.6,
+        "command_abs": 0.001,
+        "freshness_wall_s": 1.0,
+        "linear_stop_m_s": 0.02,
+        "max_tf_delta_s": 0.5,
+        "max_tilt_deg": 5.0,
+        "minimum_displacement_m": 0.5,
+        "position_m": 0.25,
+        "yaw_rad": 0.3
+      },
+      "passed": true,
+      "readiness_checks_before_goal": {
+        "all_lifecycle_nodes_active": true,
+        "both_action_servers_ready": true,
+        "both_footprints_published": true,
+        "bridge_subscribes_to_smoothed_command": true,
+        "clock_advancing": true,
+        "controller_and_behaviors_feed_velocity_smoother": true,
+        "initial_localization_position_within_0_25_m": true,
+        "initial_localization_yaw_within_0_25_rad": true,
+        "map_and_both_costmaps_received": true,
+        "no_nonzero_commands_seen": true,
+        "smoothed_command_is_only_cmd_vel_publisher": true,
+        "tf_chain_available": true,
+        "valid_lidar_received": true
+      },
+      "navigation_result": {
+        "accepted": true,
+        "displacement_m": 1.227513866488151,
+        "error_code": 0,
+        "error_msg": "",
+        "evaluation_checks": {
+          "action_succeeded": true,
+          "finite_measurements": true,
+          "no_safety_abort": true,
+          "physically_stopped": true,
+          "position_within_threshold": true,
+          "sufficient_displacement": true,
+          "yaw_within_threshold": true,
+          "zero_command": true
+        },
+        "final_ground_truth": [
+          2.4171402262322093,
+          0.8158701476610428,
+          1.444293965994207
+        ],
+        "final_position_error_m": 0.2019146964220674,
+        "final_truth_speed": [
+          0.0,
+          0.0
+        ],
+        "final_yaw_error_rad": 0.12650236080068966,
+        "initial_ground_truth": [
+          1.4999999999983804,
+          -9.364558862991238e-19,
+          4.2999072669187265e-18
+        ],
+        "last_command": [
+          0.0,
+          0.0
+        ],
+        "passed": true,
+        "request_sent": true,
+        "safety_abort": null,
+        "status": 4,
+        "target_map_pose": [
+          2.5,
+          1.0,
+          1.5707963267948966
+        ]
+      },
+      "cleanup_passed": true,
+      "observed_clock_to_wall_ratio": 0.9443347064624009,
+      "source_observation_sha256": "576fb7bcbb4c46797ff09dba276731cb49e2b2bcdeb74ee57780a9dc28736947",
+      "source_result_sha256": "1993edf871df9d6da876e3b45f4d6bf2d79f55327ec701fa5f0ece8d93c8e2c7"
+    },
+    {
+      "attempt": "negative_turn_startup150",
+      "case": "negative_turn",
+      "startup_seconds": 150.0,
+      "goal_timeout_seconds": 60.0,
+      "target_map_pose": [
+        2.5,
+        -1.0,
+        -1.5707963267948966
+      ],
+      "limits": {
+        "angular_stop_rad_s": 0.05,
+        "clearance_m": 0.6,
+        "command_abs": 0.001,
+        "freshness_wall_s": 1.0,
+        "linear_stop_m_s": 0.02,
+        "max_tf_delta_s": 0.5,
+        "max_tilt_deg": 5.0,
+        "minimum_displacement_m": 0.5,
+        "position_m": 0.25,
+        "yaw_rad": 0.3
+      },
+      "passed": false,
+      "readiness_checks_before_goal": {
+        "all_lifecycle_nodes_active": false,
+        "both_action_servers_ready": true,
+        "both_footprints_published": false,
+        "bridge_subscribes_to_smoothed_command": true,
+        "clock_advancing": true,
+        "controller_and_behaviors_feed_velocity_smoother": true,
+        "initial_localization_position_within_0_25_m": false,
+        "initial_localization_yaw_within_0_25_rad": false,
+        "map_and_both_costmaps_received": false,
+        "no_nonzero_commands_seen": true,
+        "smoothed_command_is_only_cmd_vel_publisher": true,
+        "tf_chain_available": false,
+        "valid_lidar_received": true
+      },
+      "navigation_result": {
+        "accepted": false,
+        "error": "readiness failed; no goal sent",
+        "passed": false,
+        "request_sent": false,
+        "safety_abort": null,
+        "target_map_pose": [
+          2.5,
+          -1.0,
+          -1.5707963267948966
+        ]
+      },
+      "cleanup_passed": true,
+      "observed_clock_to_wall_ratio": 0.9598093097341335,
+      "source_observation_sha256": "6dd51ec26dd5972ca2e3d4b5b52b20fdaddc3cc72b8577bc1773adf9cdabd491",
+      "source_result_sha256": "d103b8f3c697336f12ebcb3f999a572614ed915e3a74e20c58659f5aba01a20b"
+    },
+    {
+      "attempt": "negative_turn_startup150_retry",
+      "case": "negative_turn",
+      "startup_seconds": 150.0,
+      "goal_timeout_seconds": 60.0,
+      "target_map_pose": [
+        2.5,
+        -1.0,
+        -1.5707963267948966
+      ],
+      "limits": {
+        "angular_stop_rad_s": 0.05,
+        "clearance_m": 0.6,
+        "command_abs": 0.001,
+        "freshness_wall_s": 1.0,
+        "linear_stop_m_s": 0.02,
+        "max_tf_delta_s": 0.5,
+        "max_tilt_deg": 5.0,
+        "minimum_displacement_m": 0.5,
+        "position_m": 0.25,
+        "yaw_rad": 0.3
+      },
+      "passed": true,
+      "readiness_checks_before_goal": {
+        "all_lifecycle_nodes_active": true,
+        "both_action_servers_ready": true,
+        "both_footprints_published": true,
+        "bridge_subscribes_to_smoothed_command": true,
+        "clock_advancing": true,
+        "controller_and_behaviors_feed_velocity_smoother": true,
+        "initial_localization_position_within_0_25_m": true,
+        "initial_localization_yaw_within_0_25_rad": true,
+        "map_and_both_costmaps_received": true,
+        "no_nonzero_commands_seen": true,
+        "smoothed_command_is_only_cmd_vel_publisher": true,
+        "tf_chain_available": true,
+        "valid_lidar_received": true
+      },
+      "navigation_result": {
+        "accepted": true,
+        "displacement_m": 1.221663474289888,
+        "error_code": 0,
+        "error_msg": "",
+        "evaluation_checks": {
+          "action_succeeded": true,
+          "finite_measurements": true,
+          "no_safety_abort": true,
+          "physically_stopped": true,
+          "position_within_threshold": true,
+          "sufficient_displacement": true,
+          "yaw_within_threshold": true,
+          "zero_command": true
+        },
+        "final_ground_truth": [
+          2.415010536186043,
+          -0.8094549790319445,
+          -1.4231654851730695
+        ],
+        "final_position_error_m": 0.20863991462589457,
+        "final_truth_speed": [
+          0.0,
+          0.0
+        ],
+        "final_yaw_error_rad": 0.14763084162182705,
+        "initial_ground_truth": [
+          1.4999999999983804,
+          -9.364558862991238e-19,
+          4.2999072669187265e-18
+        ],
+        "last_command": [
+          0.0,
+          0.0
+        ],
+        "passed": true,
+        "request_sent": true,
+        "safety_abort": null,
+        "status": 4,
+        "target_map_pose": [
+          2.5,
+          -1.0,
+          -1.5707963267948966
+        ]
+      },
+      "cleanup_passed": true,
+      "observed_clock_to_wall_ratio": 0.9480356887856958,
+      "source_observation_sha256": "bb936beb29ebe4c83aea6c25e5c679f7462e56994a2a3f146aefc9d6f4103dc5",
+      "source_result_sha256": "63f87edb29ea387a5fc230dfb2cc5a16f180997be50d4f43162da2672bd7740d"
+    }
+  ],
+  "recorded_attempt_count": 5,
+  "successful_goal_runs": 3,
+  "readiness_failures_without_goal": 2,
+  "cases_with_successful_runs": [
+    "straight",
+    "positive_turn",
+    "negative_turn"
+  ],
+  "interpretation": "Each case has one recorded successful goal run. Two recorded readiness failures are retained. These selected development attempts are not an independent statistical success-rate benchmark.",
+  "hardware_or_general_obstacle_avoidance_validated": false
+}
