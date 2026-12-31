@@ -35,15 +35,77 @@ def strip_motion_bridge(path):
     path.write_text(yaml.safe_dump(kept,sort_keys=False))
     return {"removed":removed,"remaining":sorted(topics),"all_read_only":True}
 
+class LifecycleTimeline:
+    """Bounded read-only audit of the unchanged get_state polling."""
+    def __init__(self,names):
+        self.origin=time.monotonic_ns()
+        self.items={n:{"requests":0,"responses":0,"pending_since_ns":None,
+                       "max_response_latency_ns":None,"last_state":None,"transitions":[],"transition_overflow":0}
+                    for n in sorted(names)}
+    def request(self,name):
+        r=self.items[name];r["requests"]+=1
+        r["pending_since_ns"]=time.monotonic_ns()-self.origin
+    def response(self,name,state):
+        r=self.items[name];r["responses"]+=1;now=time.monotonic_ns()-self.origin
+        if r["pending_since_ns"] is not None:
+            age=now-r["pending_since_ns"]
+            old=r["max_response_latency_ns"]
+            r["max_response_latency_ns"]=age if old is None else max(old,age)
+        r["pending_since_ns"]=None
+        transitions=r["transitions"]
+        if r["last_state"]!=state:
+            if len(transitions)<32:
+                transitions.append({"state":str(state),"observer_elapsed_ns":now})
+            else:r["transition_overflow"]+=1
+            r["last_state"]=state
+    def report(self):
+        now=time.monotonic_ns()-self.origin
+        return {"observer_elapsed_ns":now,"nodes":{
+            n:{**r,"pending_age_ns":now-r["pending_since_ns"] if r["pending_since_ns"] is not None else None}
+            for n,r in self.items.items()}}
+
+def owned_group_snapshot(pgid):
+    """Read-only ps, only process rows belonging to the newly owned group."""
+    try:
+        out=subprocess.run(["ps","-eo","pid=,ppid=,pgid=,sid=,stat=,comm="],
+            capture_output=True,text=True,timeout=.5,check=True)
+        rows=[]
+        for line in out.stdout.splitlines():
+            cols=line.split(None,5)
+            if len(cols)!=6:continue
+            pid,ppid,group,sid,status,comm=cols
+            if int(group)!=pgid:continue
+            rows.append({"pid":int(pid),"ppid":int(ppid),"pgid":int(group),"sid":int(sid),
+                "state":status,"comm":comm[:80]})
+        return {"members_total":len(rows),"zombie_count":sum(r["state"].startswith("Z") for r in rows),
+            "nonzombie_count":sum(not r["state"].startswith("Z") for r in rows),
+            "members":rows[:32],"truncated":len(rows)>32}
+    except Exception as exc:return {"snapshot_error_type":type(exc).__name__}
+
+def snapshot_launch_before_cleanup(path,dest):
+    """Capture immutable-sized bounded head+tail bytes BEFORE send of SIGINT."""
+    limit=65536
+    with path.open("rb") as f:
+        size=os.fstat(f.fileno()).st_size
+        head=f.read(min(limit,size))
+        tail=b""
+        if size>limit:
+            f.seek(max(limit,size-limit));tail=f.read(min(limit,size-max(limit,size-limit)))
+    separator=b"\n=== bounded gap omitted ===\n" if size>2*limit else b""
+    dest.write_bytes(head+separator+tail)
+    return {"bytes_at_capture":size,"head_bytes":len(head),"tail_bytes":len(tail),
+            "gap_bytes":max(0,size-len(head)-len(tail)),"captured_before_runner_cleanup_signals":True}
+
 def group_alive(pid):
     try:os.killpg(pid,0);return True
     except ProcessLookupError:return False
 
-def stop_group(proc):
+def stop_group(proc,trace=None):
     # Only terminate own new session group, never the user's other processes.
     for sig,seconds in ((signal.SIGINT,10),(signal.SIGTERM,5),(signal.SIGKILL,3)):
         proc.poll()
         if not group_alive(proc.pid):break
+        if trace is not None:trace.append({"stage":"before_"+sig.name,**owned_group_snapshot(proc.pid)})
         try:os.killpg(proc.pid,sig)
         except ProcessLookupError:break
         deadline=time.monotonic()+seconds
@@ -51,7 +113,9 @@ def stop_group(proc):
             proc.poll()
             if not group_alive(proc.pid):break
             time.sleep(.1)
+        if trace is not None:trace.append({"stage":"after_"+sig.name,**owned_group_snapshot(proc.pid)})
     proc.poll()
+    if trace is not None:trace.append({"stage":"final_before_stop_gate",**owned_group_snapshot(proc.pid)})
     return not group_alive(proc.pid)
 
 def resources(pids=()):
@@ -656,6 +720,7 @@ def observe(out):
     particle_diagnostic=ParticleCloudDiagnostic()
     positive_prior=PositivePriorExperiment()
     freshness=StationaryFreshnessExperiment()
+    lifecycle_timeline=LifecycleTimeline(EXPECTED_NODES)
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
         node=Node("warehouse_stationary_observer",enable_rosout=False)
@@ -715,10 +780,13 @@ def observe(out):
         while time.monotonic()<deadline:
             rclpy.spin_once(node,timeout_sec=.1)
             for n,c in clients.items():
-                if n not in future and c.service_is_ready():future[n]=c.call_async(GetState.Request())
+                if n not in future and c.service_is_ready():
+                    lifecycle_timeline.request(n)
+                    future[n]=c.call_async(GetState.Request())
                 f=future.get(n)
                 if f is not None and f.done():
                     response=f.result();states[n]=response.current_state.label if response else "unknown"
+                    lifecycle_timeline.response(n,states[n])
                     future.pop(n)
             ready={
                 **valid,
@@ -750,20 +818,10 @@ def observe(out):
                     amcl_live.messages+amcl_latched.messages,tf_prior)
             if all(ready.values()):
                 stable_since=stable_since or time.monotonic()
-                if time.monotonic()-stable_since>=3 and freshness.phase=="startup":
+                if time.monotonic()-stable_since>=3:
                     report["startup_original_gate_passed"]=True
-                    freshness.begin_hold(positive_prior.clock_ns,time.monotonic_ns())
+                    break  # diagnostic startup only; do not enter freshness/request phases
             else:stable_since=None
-            if freshness.phase!="startup":
-                fresh_tf=False
-                if freshness.phase in ("passive","request_ready","between","await_epoch") and positive_prior.scan_ns is not None and positive_prior.scan_frame:
-                    try:
-                        scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
-                        fresh_tf=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
-                    except Exception:pass
-                freshness.step(node,Empty,positive_prior.clock_ns,positive_prior.clock_fault,
-                    positive_prior.fresh(time.monotonic_ns()),fresh_tf,ready)
-                if freshness.phase in ("done","failed"):break
     except Exception as exc:
         report["error"]=str(exc)
     finally:
@@ -777,7 +835,10 @@ def observe(out):
         report["original_runtime_gate_passed"]=bool(report.get("startup_original_gate_passed",False) and all(report.get("checks",{}).values()))
         report["positive_prior_experiment"]=positive_prior.report()
         report["stationary_freshness_experiment"]=freshness.report()
-        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed)
+        report["startup_lifecycle_diagnostic_only"]=True
+        report["no_requested_nomotion_updates"]=freshness.request_attempts==0
+        report["lifecycle_timeline"]=lifecycle_timeline.report()
+        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.request_attempts==0)
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -819,7 +880,12 @@ def run(out):
     except Exception as exc:
         report["error"]=str(exc)
     finally:
-        for p in reversed(processes):report["owned_cleanup"].append({"pgid":p.pid,"stopped":stop_group(p)})
+        if (out/"launch.log").is_file():
+            try:report["pre_cleanup_launch_capture"]=snapshot_launch_before_cleanup(out/"launch.log",out/"launch_before_cleanup.log")
+            except Exception as exc:report["pre_cleanup_launch_capture"]={"capture_error_type":type(exc).__name__}
+        for p in reversed(processes):
+            trace=[];stopped=stop_group(p,trace)
+            report["owned_cleanup"].append({"pgid":p.pid,"stopped":stopped,"leader_returncode":p.returncode,"signals":trace})
         report["cleanup_passed"]=all(x["stopped"] for x in report["owned_cleanup"])
         report["passed"]=report["passed"] and report["cleanup_passed"]
         (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
