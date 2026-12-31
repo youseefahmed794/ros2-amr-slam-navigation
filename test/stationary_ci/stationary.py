@@ -148,6 +148,131 @@ class AmclDiagnostic:
                 "negative_finite_planar_counts":self.planar_negative.copy(),
                 "first_source_ros_ns":self.first_source_ns,"last_source_ros_ns":self.last_source_ns}
 
+class ParticleCloudDiagnostic:
+    """Passive bounded summaries; a unique observed pair is still not proof of update identity."""
+    MAX_PARTICLES=2000
+    MAX_SOURCE_DELTA_NS=500_000_000  # diagnostic association only
+    MAX_RECEIPT_DELTA_NS=1_000_000_000
+
+    def __init__(self):
+        self.cloud_messages=0
+        self.pose_messages=0
+        self.cloud=None
+        self.pose=None
+
+    @staticmethod
+    def stamp(m):
+        sec=m.header.stamp.sec; ns=m.header.stamp.nanosec
+        if m.header.frame_id!="map" or type(sec) is not int or type(ns) is not int or sec<0 or not 0<=ns<1_000_000_000:
+            raise ValueError("header")
+        return sec*1_000_000_000+ns
+
+    @classmethod
+    def moments(cls,particles):
+        if not 1<=len(particles)<=cls.MAX_PARTICLES:raise ValueError("particle_count")
+        rows=[]
+        for p in particles:
+            t=p.pose.position;q=p.pose.orientation
+            x,y,z,a,b,c,d,w=map(float,(t.x,t.y,t.z,q.x,q.y,q.z,q.w,p.weight))
+            if not all(math.isfinite(v) for v in (x,y,z,a,b,c,d,w)) or w<0:
+                raise ValueError("nonfinite_or_negative_weight")
+            if abs(a)>1e-9 or abs(b)>1e-9 or abs(z)>1e-9 or abs(a*a+b*b+c*c+d*d-1)>1e-9:
+                raise ValueError("not_planar_unit_pose")
+            theta=math.atan2(2*d*c,1-2*c*c)
+            rows.append((x,y,theta,w))
+        total=math.fsum(p[3] for p in rows)
+        if not math.isfinite(total) or total<=0 or abs(total-1)>1e-9:
+            raise ValueError("weight_sum_not_normalized")
+        mx=math.fsum(w*x for x,y,t,w in rows)/total
+        my=math.fsum(w*y for x,y,t,w in rows)/total
+        vx=math.fsum(w*(x-mx)**2 for x,y,t,w in rows)/total
+        vy=math.fsum(w*(y-my)**2 for x,y,t,w in rows)/total
+        cs=math.fsum(w*math.cos(t) for x,y,t,w in rows)/total
+        sn=math.fsum(w*math.sin(t) for x,y,t,w in rows)/total
+        resultant=math.hypot(cs,sn)
+        circular=-2*math.log(resultant) if 0<resultant<=1 else None
+        # Reproduce upstream accumulation order; quaternion-derived yaw can
+        # differ from an internal PF angle by rounding or a full revolution.
+        sw=ax=ay=xx=yy=ac=ass=0.
+        for x,y,t,w in rows:
+            sw+=w;ax+=w*x;ay+=w*y;xx+=w*x*x;yy+=w*y*y
+            ac+=w*math.cos(t);ass+=w*math.sin(t)
+        raw_resultant=math.sqrt(ac*ac+ass*ass)
+        raw_circular=-2*math.log(raw_resultant) if raw_resultant>0 else None
+        result={"particle_count":len(rows),"weight_sum_fsum":total,
+                "weight_sum_naive":sw,
+                "x_span_m":max(p[0] for p in rows)-min(p[0] for p in rows),
+                "y_span_m":max(p[1] for p in rows)-min(p[1] for p in rows),
+                "centered":{"x_m2":vx,"y_m2":vy,"yaw_rad2":circular},
+                "normalized_resultant":resultant,
+                "naive":{"x_m2":xx/sw-(ax/sw)**2,"y_m2":yy/sw-(ay/sw)**2,"yaw_rad2":raw_circular},
+                "raw_resultant":raw_resultant}
+        # Reject nonfinite arithmetic rather than clipping any statistic.
+        json.dumps(result,allow_nan=False)
+        return result
+
+    def observe_cloud(self,m):
+        self.cloud_messages+=1
+        if self.cloud_messages!=1:return
+        receipt=time.monotonic_ns()
+        try:self.cloud={"stamp_ns":self.stamp(m),"receipt_monotonic_ns":receipt,
+                        "moments":self.moments(m.particles)}
+        except (AttributeError,TypeError,ValueError,OverflowError,IndexError) as exc:
+            self.cloud={"error":str(exc),"receipt_monotonic_ns":receipt}
+
+    def observe_pose(self,m):
+        self.pose_messages+=1
+        if self.pose_messages!=1:return
+        receipt=time.monotonic_ns()
+        try:
+            c=m.pose.covariance
+            if len(c)!=36 or not all(math.isfinite(c[i]) for i in (0,7,35)):
+                raise ValueError("covariance_diagonal")
+            self.pose={"stamp_ns":self.stamp(m),"receipt_monotonic_ns":receipt,
+                       "diagonal":{"x_m2":float(c[0]),"y_m2":float(c[7]),"yaw_rad2":float(c[35])}}
+        except (AttributeError,TypeError,ValueError,OverflowError,IndexError) as exc:
+            self.pose={"error":str(exc),"receipt_monotonic_ns":receipt}
+
+    @staticmethod
+    def endpoint_summary(node,topic):
+        try:
+            infos=node.get_publishers_info_by_topic(topic)
+            return {"publisher_count":len(infos),"endpoints":[
+                {"node_name":i.node_name,"node_namespace":i.node_namespace,
+                 "reliability":i.qos_profile.reliability.name,
+                 "durability":i.qos_profile.durability.name} for i in infos[:8]]}
+        except Exception as exc:return {"query_error_type":type(exc).__name__}
+
+    def report(self,pose_endpoints,cloud_endpoints):
+        result={"pose_messages":self.pose_messages,"cloud_messages":self.cloud_messages,
+                "first_live_pose":self.pose,"first_cloud":self.cloud,
+                "pose_endpoints":pose_endpoints,"cloud_endpoints":cloud_endpoints,
+                "association_status":"missing_or_ambiguous",
+                "exact_update_identity_proven":False,"gate_unchanged":True}
+        if self.pose_messages!=1 or self.cloud_messages!=1 or not self.pose or not self.cloud or "error" in self.pose or "error" in self.cloud:
+            return result
+        delta=self.cloud["stamp_ns"]-self.pose["stamp_ns"]
+        receipt_delta=self.cloud["receipt_monotonic_ns"]-self.pose["receipt_monotonic_ns"]
+        result.update(cloud_minus_pose_source_ns=delta,cloud_minus_pose_receipt_ns=receipt_delta)
+        def one_amcl(endpoints):
+            rows=endpoints.get("endpoints",[])
+            return endpoints.get("publisher_count")==1 and len(rows)==1 and rows[0].get("node_name")=="amcl" and rows[0].get("node_namespace")=="/"
+        if not (one_amcl(pose_endpoints) and one_amcl(cloud_endpoints)):
+            result["association_status"]="ambiguous_publishers";return result
+        if abs(delta)>self.MAX_SOURCE_DELTA_NS or abs(receipt_delta)>self.MAX_RECEIPT_DELTA_NS:
+            result["association_status"]="temporal_gap";return result
+        result["association_status"]="unique_observed_pair_not_update_identity"
+        m=self.cloud["moments"];p=self.pose["diagonal"]
+        def finite_difference(x,y):
+            if y is None:return None
+            d=x-y
+            return d if math.isfinite(d) else None
+        result["reported_minus_recomputed"]={kind:{
+            k:finite_difference(p[k],m[kind][k]) for k in p}
+            for kind in ("centered","naive")}
+        json.dumps(result,allow_nan=False)
+        return result
+
 def offered_qos_diagnostic(node):
     """Read-only endpoint query. Bounded output; no identities or GIDs."""
     try:
@@ -182,6 +307,7 @@ def observe(out):
     from rosgraph_msgs.msg import Clock
     from sensor_msgs.msg import LaserScan
     from nav_msgs.msg import Odometry,OccupancyGrid
+    from nav2_msgs.msg import ParticleCloud
     from geometry_msgs.msg import PoseWithCovarianceStamped,Twist
     from lifecycle_msgs.srv import GetState
     from tf2_ros import Buffer,TransformListener
@@ -190,6 +316,7 @@ def observe(out):
             "thresholds":{"max_stationary_drift_m":MAX_STATIONARY_DRIFT_M,"wall_seconds":RUN_SECONDS}}
     node=None
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
+    particle_diagnostic=ParticleCloudDiagnostic()
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
         node=Node("warehouse_stationary_observer",enable_rosout=False)
@@ -213,6 +340,7 @@ def observe(out):
             valid["wheel_odom"]=all(math.isfinite(v) for v in (p.x,p.y,p.z))
         def amcl_cb(m):
             amcl_live.observe(m)
+            particle_diagnostic.observe_pose(m)
             p=m.pose.pose.position;q=m.pose.pose.orientation;c=m.pose.covariance
             valid["amcl"]=(m.header.frame_id=="map" and len(c)==36 and
                 all(math.isfinite(v) for v in (p.x,p.y,p.z,q.x,q.y,q.z,q.w,*c)) and
@@ -228,6 +356,7 @@ def observe(out):
         node.create_subscription(Odometry,"/ground_truth",gt_cb,qos)
         node.create_subscription(LaserScan,"/scan",scan_cb,qos)
         node.create_subscription(Odometry,"/wheel_odom",odom_cb,qos)
+        node.create_subscription(ParticleCloud,"/particle_cloud",particle_diagnostic.observe_cloud,qos)
         node.create_subscription(PoseWithCovarianceStamped,"/amcl_pose",amcl_cb,qos)
         # Diagnostic only: does a reliable transient-local subscriber see a
         # retained pose missed by the original BEST_EFFORT/VOLATILE observer?
@@ -272,6 +401,9 @@ def observe(out):
             "diagnostic_transient_local":amcl_latched.report(),
             "offered_qos":offered_qos_diagnostic(node) if node else {"query_error_type":"node_unavailable"},
             "gate_unchanged":True}
+        pose_eps=particle_diagnostic.endpoint_summary(node,"/amcl_pose") if node else {}
+        cloud_eps=particle_diagnostic.endpoint_summary(node,"/particle_cloud") if node else {}
+        report["particle_cloud_diagnostic"]=particle_diagnostic.report(pose_eps,cloud_eps)
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
