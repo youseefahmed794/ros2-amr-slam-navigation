@@ -428,6 +428,186 @@ class PositivePriorExperiment:
                 "actual_AMCL_receipt_requires_launch_log_confirmation":True,
                 "stationary_snapshot_only":True}
 
+FRESHNESS_LIMIT_NS=1_000_000_000
+PASSIVE_HOLD_NS=5_000_000_000
+FORCED_INTERVAL_NS=2_000_000_000
+FORCED_WAIT_NS=4_000_000_000
+NOMOTION_SERVICE="/request_nomotion_update"
+
+class StationaryFreshnessExperiment:
+    """Separate passive hold and, if needed, two bounded requested update epochs."""
+    def __init__(self):
+        self.phase="startup";self.blocker=None
+        self.pose_messages=0;self.pose_duplicates=0;self.pose_unique=0;self.invalid_poses=0
+        self.scan_unique=0;self.scan_duplicates=0;self.scan_stamp=None
+        self.latest_pose=None;self.epoch_fault=False
+        self.passive=None;self.epochs=[];self.client=None;self.future=None
+        self.request_attempts=0;self.completed=False;self.mode=None
+        self.final_age=None;self.final_receipt_age=None
+
+    @staticmethod
+    def stamp(m):
+        sec=m.header.stamp.sec;ns=m.header.stamp.nanosec
+        if type(sec) is not int or type(ns) is not int or sec<0 or not 0<=ns<1_000_000_000:
+            raise ValueError("invalid stamp")
+        return sec*1_000_000_000+ns
+
+    def scan_seen(self,m,valid):
+        if not valid:return
+        try:t=self.stamp(m)
+        except (AttributeError,TypeError,ValueError):self.epoch_fault=True;return
+        if self.scan_stamp is not None:
+            if t<self.scan_stamp:self.epoch_fault=True;return
+            if t==self.scan_stamp:self.scan_duplicates+=1;return
+        self.scan_unique+=1;self.scan_stamp=t
+
+    def pose_seen(self,m,valid):
+        """Duplicate/retained data cannot refresh the last unique live receipt."""
+        self.pose_messages+=1
+        if not valid:self.invalid_poses+=1;return
+        try:
+            t=self.stamp(m);c=m.pose.covariance
+            if m.header.frame_id!="map":raise ValueError("frame")
+            if self.latest_pose is not None:
+                old=self.latest_pose["source_ns"]
+                if t<old:self.epoch_fault=True;return
+                if t==old:self.pose_duplicates+=1;return
+            self.latest_pose={"source_ns":t,"receipt_monotonic_ns":time.monotonic_ns(),
+                "diagonal":{"x_m2":float(c[0]),"y_m2":float(c[7]),"yaw_rad2":float(c[35])}}
+            self.pose_unique+=1
+        except (AttributeError,TypeError,ValueError,IndexError,OverflowError):self.epoch_fault=True
+
+    def ages(self,clock_ns,now):
+        if self.latest_pose is None or clock_ns is None:return (None,None)
+        return (clock_ns-self.latest_pose["source_ns"],now-self.latest_pose["receipt_monotonic_ns"])
+
+    def fresh(self,clock_ns,now):
+        a,b=self.ages(clock_ns,now)
+        return bool(a is not None and b is not None and 0<=a<=FRESHNESS_LIMIT_NS and 0<=b<=FRESHNESS_LIMIT_NS)
+
+    def begin_hold(self,clock_ns,now):
+        if self.phase!="startup" or self.epoch_fault or self.latest_pose is None or self.scan_stamp is None or clock_ns is None:
+            self.fail("startup_epoch_invalid");return
+        self.passive={"start_clock_ns":clock_ns,"start_scan_ns":self.scan_stamp,
+            "start_pose_unique":self.pose_unique,"start_scan_unique":self.scan_unique,
+            "start_pose_source_ns":self.latest_pose["source_ns"],"observations":0,
+            "stale_or_unavailable_observations":0,"max_pose_source_age_ns":None,
+            "max_pose_receipt_age_ns":None}
+        self.phase="passive"
+
+    def fail(self,reason):
+        self.blocker=reason;self.phase="failed";self.completed=False
+
+    @staticmethod
+    def sole_nomotion_server(node):
+        if node.count_services(NOMOTION_SERVICE)!=1:return False
+        rows=[types for name,types in node.get_service_names_and_types_by_node("amcl","/") if name==NOMOTION_SERVICE]
+        return rows==[["std_srvs/srv/Empty"]]
+
+    def step(self,node,empty_type,clock_ns,clock_fault,scan_fresh,tf_ready,ready,now=None):
+        if self.phase in ("startup","failed","done"):return
+        if now is None:now=time.monotonic_ns()
+        if self.epoch_fault or clock_fault or clock_ns is None:
+            self.fail("clock_or_source_epoch_fault");return
+        if not all(ready.values()):
+            self.fail("original_readiness_gate_lost");return
+        self.final_age,self.final_receipt_age=self.ages(clock_ns,now)
+        if self.phase=="passive":
+            p=self.passive;p["observations"]+=1
+            if not self.fresh(clock_ns,now):p["stale_or_unavailable_observations"]+=1
+            for key,value in (("max_pose_source_age_ns",self.final_age),("max_pose_receipt_age_ns",self.final_receipt_age)):
+                if value is not None:p[key]=value if p[key] is None else max(p[key],value)
+            if clock_ns-p["start_clock_ns"]<PASSIVE_HOLD_NS:return
+            p.update(end_clock_ns=clock_ns,end_scan_ns=self.scan_stamp,
+                end_pose_source_ns=self.latest_pose["source_ns"],new_unique_poses=self.pose_unique-p["start_pose_unique"],
+                new_unique_scans=self.scan_unique-p["start_scan_unique"],end_pose_source_age_ns=self.final_age)
+            if not scan_fresh or p["new_unique_scans"]<10 or self.scan_stamp<=p["start_scan_ns"]:
+                self.fail("passive_scan_progression_not_verified");return
+            if p["stale_or_unavailable_observations"]==0 and p["new_unique_poses"]>=2:
+                p["assessment"]="continuous_freshness_in_observed_hold"
+                self.mode="passive";self.completed=True;self.phase="done";return
+            p["assessment"]="freshness_not_continuously_observed_not_localization_failure"
+            self.phase="request_ready"
+        if self.phase=="between":
+            last=self.epochs[-1]
+            if clock_ns-last["complete_clock_ns"]<FORCED_INTERVAL_NS:return
+            if self.scan_unique<=last["complete_scan_unique"]:return
+            self.phase="request_ready"
+        if self.phase=="request_ready":
+            if not scan_fresh or not tf_ready or self.latest_pose is None or self.latest_pose["source_ns"]>=clock_ns:return
+            try:
+                verify_prior_environment()
+                if not PositivePriorExperiment.sole_amcl(node.get_publishers_info_by_topic("/amcl_pose")):
+                    self.fail("ambiguous_AMCL_pose_publisher");return
+                n=node.count_services(NOMOTION_SERVICE)
+                if n==0:return
+                if n!=1 or not self.sole_nomotion_server(node):
+                    self.fail("ambiguous_nomotion_service");return
+                if self.client is None:
+                    if node.count_clients(NOMOTION_SERVICE)!=0:
+                        self.fail("unexpected_nomotion_client");return
+                    self.client=node.create_client(empty_type,NOMOTION_SERVICE)
+                    return
+                count=node.count_clients(NOMOTION_SERVICE)
+                if count>1:
+                    self.fail("unexpected_nomotion_client");return
+                if count!=1 or not self.client.service_is_ready():return
+                if self.request_attempts>=2:
+                    self.fail("request_budget_exhausted");return
+                stamp=clock_ns
+                self.request_attempts+=1
+                epoch={"number":self.request_attempts,"request_source_epoch_ns":stamp,
+                    "request_receipt_monotonic_ns":time.monotonic_ns(),"prior_pose_source_ns":self.latest_pose["source_ns"],
+                    "prior_pose_unique":self.pose_unique,"prior_scan_unique":self.scan_unique,
+                    "prior_scan_ns":self.scan_stamp,"response_received":False,"success":False}
+                self.epochs.append(epoch)
+                self.phase="await_epoch";self.future=self.client.call_async(empty_type.Request())
+            except Exception as exc:self.fail("nomotion_request_error:"+type(exc).__name__)
+            return
+        if self.phase=="await_epoch":
+            e=self.epochs[-1]
+            if now-e["request_receipt_monotonic_ns"]>FORCED_WAIT_NS:
+                self.fail("nomotion_epoch_timeout_no_retry");return
+            try:
+                if self.future.done() and not e["response_received"]:
+                    response=self.future.result()
+                    if not isinstance(response,empty_type.Response):
+                        self.fail("nomotion_response_type_or_failure");return
+                    e["response_received"]=True;e["response_receipt_monotonic_ns"]=now
+            except Exception as exc:
+                self.fail("nomotion_response_error:"+type(exc).__name__);return
+            p=self.latest_pose
+            if not e["response_received"] or p is None or self.pose_unique<=e["prior_pose_unique"]:return
+            if not (p["source_ns"]>e["request_source_epoch_ns"] and p["source_ns"]>e["prior_pose_source_ns"]
+                    and p["receipt_monotonic_ns"]>=e["request_receipt_monotonic_ns"]):
+                # A delayed old scan/message cannot satisfy a later epoch.
+                return
+            if not self.fresh(clock_ns,now) or not scan_fresh or not tf_ready or self.scan_stamp<p["source_ns"] or self.scan_unique<=e["prior_scan_unique"]:
+                return
+            try:
+                if not PositivePriorExperiment.sole_amcl(node.get_publishers_info_by_topic("/amcl_pose")) or not self.sole_nomotion_server(node) or node.count_clients(NOMOTION_SERVICE)!=1:
+                    self.fail("epoch_endpoint_identity_not_unique");return
+            except Exception as exc:
+                self.fail("epoch_endpoint_check_error:"+type(exc).__name__);return
+            e.update(success=True,pose=dict(p),complete_clock_ns=clock_ns,
+                complete_scan_ns=self.scan_stamp,complete_scan_unique=self.scan_unique,
+                pose_source_age_ns=self.final_age,pose_receipt_age_ns=self.final_receipt_age)
+            self.future=None
+            if self.request_attempts==2:
+                self.phase="done";self.completed=True;self.mode="two_explicit_nomotion_updates"
+            else:self.phase="between"
+
+    def report(self):
+        return {"phase":self.phase,"completed":self.completed,"mode":self.mode,"blocker":self.blocker,
+            "pose_messages":self.pose_messages,"pose_unique":self.pose_unique,"pose_duplicates":self.pose_duplicates,
+            "invalid_poses":self.invalid_poses,"scan_unique":self.scan_unique,"scan_duplicates":self.scan_duplicates,
+            "source_epoch_fault":self.epoch_fault,"passive_hold":self.passive,"request_attempts":self.request_attempts,
+            "requested_update_epochs":self.epochs,"last_live_pose":self.latest_pose,
+            "latest_pose_source_age_ns":self.final_age,"latest_pose_receipt_age_ns":self.final_receipt_age,
+            "no_pose_relabeling":True,"continuous_freshness_observed_during_sampled_hold":self.completed and self.mode=="passive",
+            "requested_updates_are_not_autonomous_periodic_localization":True,
+            "no_movement_or_navigation_claim":True}
+
 def offered_qos_diagnostic(node):
     """Read-only endpoint query. Bounded output; no identities or GIDs."""
     try:
@@ -466,6 +646,7 @@ def observe(out):
     from nav2_msgs.msg import ParticleCloud
     from geometry_msgs.msg import PoseWithCovarianceStamped,Twist
     from lifecycle_msgs.srv import GetState
+    from std_srvs.srv import Empty
     from tf2_ros import Buffer,TransformListener
     verify_prior_environment()
     report={"mode":"actual_stationary_gazebo_readiness_no_goal","passed":False,
@@ -474,6 +655,7 @@ def observe(out):
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
     particle_diagnostic=ParticleCloudDiagnostic()
     positive_prior=PositivePriorExperiment()
+    freshness=StationaryFreshnessExperiment()
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
         node=Node("warehouse_stationary_observer",enable_rosout=False)
@@ -495,6 +677,7 @@ def observe(out):
         def scan_cb(m):
             valid["scan"]=bool(m.ranges and any(math.isfinite(v) and m.range_min<=v<=m.range_max for v in m.ranges))
             positive_prior.scan_seen(m,valid["scan"])
+            freshness.scan_seen(m,valid["scan"])
         def odom_cb(m):
             p=m.pose.pose.position
             valid["wheel_odom"]=all(math.isfinite(v) for v in (p.x,p.y,p.z))
@@ -507,6 +690,7 @@ def observe(out):
                 abs(math.sqrt(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w)-1)<.001 and
                 min(c[0],c[7],c[35])>=0)
             positive_prior.pose_seen(m,valid["amcl"])
+            freshness.pose_seen(m,valid["amcl"])
         def map_cb(m):
             valid["map"]=(m.header.frame_id=="map" and m.info.width==620 and m.info.height==420
                 and abs(m.info.resolution-.05)<1e-6 and len(m.data)==620*420)
@@ -566,9 +750,20 @@ def observe(out):
                     amcl_live.messages+amcl_latched.messages,tf_prior)
             if all(ready.values()):
                 stable_since=stable_since or time.monotonic()
-                if time.monotonic()-stable_since>=3:
-                    report["passed"]=True;break
+                if time.monotonic()-stable_since>=3 and freshness.phase=="startup":
+                    report["startup_original_gate_passed"]=True
+                    freshness.begin_hold(positive_prior.clock_ns,time.monotonic_ns())
             else:stable_since=None
+            if freshness.phase!="startup":
+                fresh_tf=False
+                if freshness.phase in ("passive","request_ready","between","await_epoch") and positive_prior.scan_ns is not None and positive_prior.scan_frame:
+                    try:
+                        scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
+                        fresh_tf=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
+                    except Exception:pass
+                freshness.step(node,Empty,positive_prior.clock_ns,positive_prior.clock_fault,
+                    positive_prior.fresh(time.monotonic_ns()),fresh_tf,ready)
+                if freshness.phase in ("done","failed"):break
     except Exception as exc:
         report["error"]=str(exc)
     finally:
@@ -579,9 +774,10 @@ def observe(out):
         pose_eps=particle_diagnostic.endpoint_summary(node,"/amcl_pose") if node else {}
         cloud_eps=particle_diagnostic.endpoint_summary(node,"/particle_cloud") if node else {}
         report["particle_cloud_diagnostic"]=particle_diagnostic.report(pose_eps,cloud_eps)
-        report["original_runtime_gate_passed"]=report["passed"]
+        report["original_runtime_gate_passed"]=bool(report.get("startup_original_gate_passed",False) and all(report.get("checks",{}).values()))
         report["positive_prior_experiment"]=positive_prior.report()
-        report["passed"]=bool(report["passed"] and report["positive_prior_experiment"]["experiment_observation_ok"])
+        report["stationary_freshness_experiment"]=freshness.report()
+        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed)
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
