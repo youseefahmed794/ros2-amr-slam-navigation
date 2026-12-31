@@ -580,12 +580,20 @@ FRESHNESS_LIMIT_NS=1_000_000_000
 PASSIVE_HOLD_NS=5_000_000_000
 FORCED_INTERVAL_NS=2_000_000_000
 FORCED_WAIT_NS=4_000_000_000
+# Diagnostic only: schedule strictly inside the observed 10 Hz scan interval.
+REQUEST_PHASE_MIN_NS=10_000_000
+REQUEST_PHASE_MAX_NS=30_000_000
+REQUEST_SCAN_PERIOD_MIN_NS=80_000_000
+REQUEST_SCAN_PERIOD_MAX_NS=120_000_000
+REQUEST_PHASE_WAIT_NS=2_000_000_000
 NOMOTION_SERVICE="/request_nomotion_update"
 
 class StationaryFreshnessExperiment:
     """Separate passive hold and, if needed, two bounded requested update epochs."""
-    def __init__(self):
+    def __init__(self,phase_guard=False):
         self.phase="startup";self.blocker=None
+        self.phase_guard=phase_guard;self.phase_wait_started_ns=None
+        self.scan_period_ns=None
         self.pose_messages=0;self.pose_duplicates=0;self.pose_unique=0;self.invalid_poses=0
         self.scan_unique=0;self.scan_duplicates=0;self.scan_stamp=None
         self.latest_pose=None;self.epoch_fault=False
@@ -607,6 +615,7 @@ class StationaryFreshnessExperiment:
         if self.scan_stamp is not None:
             if t<self.scan_stamp:self.epoch_fault=True;return
             if t==self.scan_stamp:self.scan_duplicates+=1;return
+            self.scan_period_ns=t-self.scan_stamp
         self.scan_unique+=1;self.scan_stamp=t
 
     def pose_seen(self,m,valid):
@@ -682,6 +691,10 @@ class StationaryFreshnessExperiment:
             if self.scan_unique<=last["complete_scan_unique"]:return
             self.phase="request_ready"
         if self.phase=="request_ready":
+            if self.phase_guard:
+                if self.phase_wait_started_ns is None:self.phase_wait_started_ns=now
+                if now-self.phase_wait_started_ns>REQUEST_PHASE_WAIT_NS:
+                    self.fail("nomotion_request_phase_timeout_no_request");return
             if not scan_fresh or not tf_ready or self.latest_pose is None or self.latest_pose["source_ns"]>=clock_ns:return
             try:
                 verify_prior_environment()
@@ -703,11 +716,18 @@ class StationaryFreshnessExperiment:
                 if self.request_attempts>=2:
                     self.fail("request_budget_exhausted");return
                 stamp=clock_ns
+                scan_phase_ns=stamp-self.scan_stamp if self.scan_stamp is not None else None
+                if self.phase_guard and not (self.scan_period_ns is not None and
+                    REQUEST_SCAN_PERIOD_MIN_NS<=self.scan_period_ns<=REQUEST_SCAN_PERIOD_MAX_NS and
+                    scan_phase_ns is not None and REQUEST_PHASE_MIN_NS<=scan_phase_ns<=REQUEST_PHASE_MAX_NS):
+                    return
+                self.phase_wait_started_ns=None
                 self.request_attempts+=1
                 epoch={"number":self.request_attempts,"request_source_epoch_ns":stamp,
                     "request_receipt_monotonic_ns":time.monotonic_ns(),"prior_pose_source_ns":self.latest_pose["source_ns"],
                     "prior_pose_unique":self.pose_unique,"prior_scan_unique":self.scan_unique,
-                    "prior_scan_ns":self.scan_stamp,"response_received":False,"success":False}
+                    "prior_scan_ns":self.scan_stamp,"request_scan_phase_ns":scan_phase_ns,
+                    "observed_scan_period_ns":self.scan_period_ns,"response_received":False,"success":False}
                 self.epochs.append(epoch)
                 self.phase="await_epoch";self.future=self.client.call_async(empty_type.Request())
             except Exception as exc:self.fail("nomotion_request_error:"+type(exc).__name__)
@@ -752,6 +772,9 @@ class StationaryFreshnessExperiment:
             "source_epoch_fault":self.epoch_fault,"passive_hold":self.passive,"request_attempts":self.request_attempts,
             "requested_update_epochs":self.epochs,"last_live_pose":self.latest_pose,
             "latest_pose_source_age_ns":self.final_age,"latest_pose_receipt_age_ns":self.final_receipt_age,
+            "request_phase_guard_enabled":self.phase_guard,
+            "request_phase_window_ns":[REQUEST_PHASE_MIN_NS,REQUEST_PHASE_MAX_NS] if self.phase_guard else None,
+            "request_phase_wait_ns":REQUEST_PHASE_WAIT_NS if self.phase_guard else None,
             "no_pose_relabeling":True,"continuous_freshness_observed_during_sampled_hold":self.completed and self.mode=="passive",
             "requested_updates_are_not_autonomous_periodic_localization":True,
             "no_movement_or_navigation_claim":True}
@@ -803,7 +826,7 @@ def observe(out):
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
     particle_diagnostic=ParticleCloudDiagnostic()
     positive_prior=PositivePriorExperiment()
-    freshness=StationaryFreshnessExperiment()
+    freshness=StationaryFreshnessExperiment(phase_guard=True)
     lifecycle_timeline=LifecycleTimeline(EXPECTED_NODES)
     lifecycle_poller=None
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])

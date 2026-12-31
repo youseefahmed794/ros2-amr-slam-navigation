@@ -129,6 +129,55 @@ class FreshTests(unittest.TestCase):
         f.scan_seen(msg(4_500_000_000),True);self.pose(f,3_100_000_000,12_100_000_000)
         self.tick(f,n,4_500_000_000,13_500_000_000)
         self.assertEqual(f.phase,"await_epoch");self.assertFalse(f.epochs[0]["success"])
+    def phase_guard_pair(self):
+        f,n=self.setup_pair();f.phase_guard=True;f.phase="request_ready"
+        f.scan_seen(msg(1_100_000_000),True)
+        return f,n
+    def test_phase_guard_waits_for_interior_of_scan_period(self):
+        f,n=self.phase_guard_pair()
+        self.tick(f,n,1_100_000_000,10_100_000_000)
+        self.assertEqual(n.clients,1)
+        for sim in (1_100_000_000,1_109_000_000,1_131_000_000,1_200_000_000):
+            self.tick(f,n,sim,10_200_000_000)
+            self.assertEqual(len(n.client.calls),0)
+        f.scan_seen(msg(1_200_000_000),True)
+        self.tick(f,n,1_220_000_000,10_220_000_000)
+        self.assertEqual(len(n.client.calls),1)
+        self.assertEqual(f.epochs[0]["request_scan_phase_ns"],20_000_000)
+        self.assertEqual(f.epochs[0]["observed_scan_period_ns"],100_000_000)
+    def test_phase_guard_rejects_bad_scan_period_and_times_out_without_request(self):
+        f,n=self.phase_guard_pair()
+        f.scan_seen(msg(1_300_000_000),True)
+        self.tick(f,n,1_320_000_000,10_320_000_000)
+        self.tick(f,n,1_320_000_000,10_330_000_000)
+        self.assertEqual(len(n.client.calls),0)
+        self.tick(f,n,1_320_000_000,12_320_000_001)
+        self.assertEqual(f.blocker,"nomotion_request_phase_timeout_no_request")
+        self.assertEqual(f.request_attempts,0)
+    def test_phase_guard_keeps_strict_epoch_and_two_requests(self):
+        f,n=self.phase_guard_pair()
+        self.tick(f,n,1_120_000_000,10_120_000_000)
+        self.tick(f,n,1_120_000_000,10_121_000_000)
+        n.client.calls[0].ack=True
+        self.pose(f,1_120_000_000,10_122_000_000)
+        self.tick(f,n,1_130_000_000,10_130_000_000)
+        self.assertEqual(f.phase,"await_epoch")
+        self.assertFalse(f.epochs[0]["success"])
+        f.scan_seen(msg(1_200_000_000),True);self.pose(f,1_200_000_000,10_200_000_000)
+        self.tick(f,n,1_201_000_000,10_201_000_000)
+        self.assertEqual(f.phase,"between")
+        f.scan_seen(msg(3_200_000_000),True)
+        f.scan_seen(msg(3_300_000_000),True)
+        self.tick(f,n,3_300_000_000,12_300_000_000)
+        self.assertEqual(len(n.client.calls),1)
+        self.tick(f,n,3_320_000_000,12_320_000_000)
+        self.assertEqual(len(n.client.calls),2)
+        n.client.calls[1].ack=True
+        f.scan_seen(msg(3_400_000_000),True);self.pose(f,3_400_000_000,12_400_000_000)
+        self.tick(f,n,3_401_000_000,12_401_000_000)
+        self.assertTrue(f.completed)
+        self.assertEqual(f.mode,"two_explicit_nomotion_updates")
+        self.assertEqual(f.request_attempts,2)
     def test_native_empty_service_contract(self):
         try:
             from std_srvs.srv import Empty as ActualEmpty
