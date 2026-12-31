@@ -1,4 +1,4 @@
-"""Headless Gazebo stationary readiness only; no action client or motion publisher."""
+"""Headless Gazebo stationary readiness; opt-in isolated planning diagnostic only."""
 import argparse
 import json
 import math
@@ -14,6 +14,13 @@ ALLOWED_GZ_TO_ROS={"/clock","/wheel_odom","/imu/data","/scan","/ground_truth","/
 EXPECTED_NODES={"map_server","amcl","controller_server","planner_server","bt_navigator"}
 MAX_STATIONARY_DRIFT_M=0.05
 RUN_SECONDS=60
+
+def planning_enabled():
+    flag=os.environ.get("WAREHOUSE_PLAN_ONLY","0")
+    if flag not in ("0","1"):raise RuntimeError("invalid planning-only flag")
+    if flag=="1" and os.environ.get("GITHUB_ACTIONS")!="true":
+        raise RuntimeError("planning diagnostic restricted to disposable GitHub CI")
+    return flag=="1"
 
 def strip_motion_bridge(path):
     """Mutate staged disposable copy only. Refuse unknown direction/topic."""
@@ -820,7 +827,16 @@ def observe(out):
     from std_srvs.srv import Empty
     from tf2_ros import Buffer,TransformListener
     verify_prior_environment()
-    report={"mode":"actual_stationary_gazebo_readiness_no_goal","passed":False,
+    plan_probe=None
+    if planning_enabled():
+        from ament_index_python.packages import get_package_share_directory
+        verify_bridge(Path(get_package_share_directory("amr_slam_navigation"))/"config/gazebo_bridge.yaml")
+        from planning_probe import PlanningProbe
+        from rclpy.action import ActionClient
+        from rclpy.action.graph import get_action_server_names_and_types_by_node
+        from nav2_msgs.action import ComputePathToPose
+        plan_probe=PlanningProbe()
+    report={"mode":"actual_stationary_gazebo_planning_only" if plan_probe is not None else "actual_stationary_gazebo_readiness_no_goal","passed":False,
             "thresholds":{"max_stationary_drift_m":MAX_STATIONARY_DRIFT_M,"wall_seconds":RUN_SECONDS}}
     node=None
     amcl_live=AmclDiagnostic();amcl_latched=AmclDiagnostic()
@@ -836,7 +852,7 @@ def observe(out):
         mapq=QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         priorq=QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE,durability=DurabilityPolicy.VOLATILE)
         clock=[];gt=[];valid={"scan":False,"wheel_odom":False,"amcl":False,"map":False}
-        nonzero=[False]
+        nonzero=[False];map_snapshot=[None]
         def clock_cb(m):
             positive_prior.clock_seen(m)
             t=m.clock.sec+m.clock.nanosec/1e9
@@ -867,6 +883,7 @@ def observe(out):
         def map_cb(m):
             valid["map"]=(m.header.frame_id=="map" and m.info.width==620 and m.info.height==420
                 and abs(m.info.resolution-.05)<1e-6 and len(m.data)==620*420)
+            if valid["map"] and plan_probe is not None:map_snapshot[0]=m
         def twist_cb(m):
             if any(not math.isfinite(v) or abs(v)>1e-6 for v in (m.linear.x,m.linear.y,m.linear.z,m.angular.x,m.angular.y,m.angular.z)):
                 nonzero[0]=True
@@ -927,14 +944,26 @@ def observe(out):
             else:stable_since=None
             if freshness.phase!="startup":
                 fresh_tf=False
-                if freshness.phase in ("passive","request_ready","between","await_epoch") and positive_prior.scan_ns is not None and positive_prior.scan_frame:
+                if (freshness.phase in ("passive","request_ready","between","await_epoch") or (plan_probe is not None and freshness.completed)) and positive_prior.scan_ns is not None and positive_prior.scan_frame:
                     try:
                         scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
                         fresh_tf=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
                     except Exception:pass
                 freshness.step(node,Empty,positive_prior.clock_ns,positive_prior.clock_fault,
                     positive_prior.fresh(time.monotonic_ns()),fresh_tf,ready)
-                if freshness.phase in ("done","failed"):break
+                if freshness.phase=="failed":break
+                if freshness.completed:
+                    if plan_probe is None:break
+                    start_xy=None
+                    try:
+                        tr=tf.lookup_transform("map","base_footprint",Time()).transform.translation
+                        if all(math.isfinite(v) for v in (tr.x,tr.y)):start_xy=(float(tr.x),float(tr.y))
+                    except Exception:pass
+                    now=time.monotonic_ns()
+                    plan_probe.step(node,ComputePathToPose,ActionClient,get_action_server_names_and_types_by_node,
+                        verify_prior_environment,positive_prior.clock_ns,start_xy,map_snapshot[0],ready,
+                        positive_prior.fresh(now) and fresh_tf,freshness.fresh(positive_prior.clock_ns,now),now)
+                    if plan_probe.phase in ("done","failed"):break
     except Exception as exc:
         report["error"]=str(exc)
     finally:
@@ -952,7 +981,8 @@ def observe(out):
         report["no_requested_nomotion_updates"]=freshness.request_attempts==0
         report["lifecycle_timeline"]=lifecycle_timeline.report()
         report["bounded_lifecycle_polling"]=lifecycle_poller.report() if lifecycle_poller else {"unavailable":True}
-        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed)
+        report["planning_only_experiment"]=plan_probe.report if plan_probe is not None else {"enabled":False}
+        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed and (plan_probe is None or plan_probe.report["passed"]))
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
@@ -961,6 +991,7 @@ def observe(out):
 
 def run(out):
     verify_prior_environment()
+    planning_enabled()
     from ament_index_python.packages import get_package_share_directory
     share=Path(get_package_share_directory("amr_slam_navigation"))
     verify_bridge(share/"config/gazebo_bridge.yaml")
