@@ -69,6 +69,13 @@ LIFECYCLE_STATE_MAX_AGE_NS=1_000_000_000  # conservative request-age, no stale a
 NAVIGATION_STARTUP_QUIET_NS=8_000_000_000
 NAVIGATION_STARTUP_QUIET_NODES=("planner_server","controller_server","bt_navigator")
 
+def navigation_startup_deferral_ns(value):
+    """Only the two prospectively fixed A/B conditions; default preserves PR15."""
+    if value=="0":return 0
+    if value=="8":return NAVIGATION_STARTUP_QUIET_NS
+    raise ValueError("NAV_DIAGNOSTIC_QUIET_S must be exactly 0 or 8")
+
+
 class BoundedLifecyclePoller:
     """Read-only GetState cadence; no catch-up bursts or overlapping requests."""
     def __init__(self,clients,request_factory,timeline,clock=None,defer_ns_by_node=None):
@@ -855,7 +862,8 @@ def observe(out):
         tf=Buffer();listener=TransformListener(tf,node)
         clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in EXPECTED_NODES}
         lifecycle_poller=BoundedLifecyclePoller(clients,GetState.Request,lifecycle_timeline,
-            defer_ns_by_node={n:NAVIGATION_STARTUP_QUIET_NS for n in NAVIGATION_STARTUP_QUIET_NODES})
+            defer_ns_by_node={n:navigation_startup_deferral_ns(os.environ.get("NAV_DIAGNOSTIC_QUIET_S","8"))
+                              for n in NAVIGATION_STARTUP_QUIET_NODES})
         states={};deadline=time.monotonic()+RUN_SECONDS-5;stable_since=None
         while time.monotonic()<deadline:
             rclpy.spin_once(node,timeout_sec=.1)
