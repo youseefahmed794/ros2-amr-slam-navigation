@@ -119,4 +119,16 @@ class PollTests(unittest.TestCase):
         for invalid in ({"missing":8},{"amcl":-1},{"amcl":True},{"amcl":1.5}):
             with self.subTest(invalid=invalid),self.assertRaises(ValueError):
                 self.setup_poll(defer=invalid)
+    def test_ab_condition_is_exact_and_bounded(self):
+        self.assertEqual(m.navigation_startup_deferral_ns("0"),0)
+        self.assertEqual(m.navigation_startup_deferral_ns("8"),8_000_000_000)
+        for value in ("", "1", "08", "8.0", "-1", "9", None, 0, 8):
+            with self.subTest(value=value),self.assertRaises(ValueError):
+                m.navigation_startup_deferral_ns(value)
+    def test_ab_baseline_keeps_all_five_clients_eligible(self):
+        names=("amcl","map_server","planner_server","controller_server","bt_navigator")
+        p,cs,t,c=self.setup_poll(names,{n:m.navigation_startup_deferral_ns("0") for n in names[2:]})
+        p.step()
+        self.assertTrue(all(len(cs[n].calls)==1 for n in names))
+        self.assertTrue(all(p.report()["first_request_elapsed_ns"][n]==0 for n in names))
 if __name__=="__main__":unittest.main(verbosity=2)
