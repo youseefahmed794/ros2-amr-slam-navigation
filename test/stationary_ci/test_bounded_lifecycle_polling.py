@@ -23,9 +23,9 @@ class Timeline:
     def request(self,name):self.requests.append(name)
     def response(self,name,state):self.responses.append((name,state))
 class PollTests(unittest.TestCase):
-    def setup_poll(self,names=("amcl",)):
+    def setup_poll(self,names=("amcl",),defer=None):
         clock=Clock();clients={n:Client(clock) for n in names};timeline=Timeline()
-        p=m.BoundedLifecyclePoller(clients,lambda:object(),timeline,clock=clock)
+        p=m.BoundedLifecyclePoller(clients,lambda:object(),timeline,clock=clock,defer_ns_by_node=defer)
         return p,clients,timeline,clock
     def test_exact_two_hz_and_no_catch_up(self):
         p,cs,t,c=self.setup_poll();client=cs["amcl"]
@@ -87,4 +87,36 @@ class PollTests(unittest.TestCase):
             self.assertTrue(all(b[0]-a[0]>=500_000_000 for a,b in zip(client.calls,client.calls[1:])))
             self.assertEqual(p.report()["requests"][n],expected)
         self.assertEqual(len(p.pending),5)
+    def test_navigation_quiet_window_preserves_localization_and_gate(self):
+        names=("amcl","map_server","planner_server","controller_server","bt_navigator")
+        deferred={n:8_000_000_000 for n in names[2:]}
+        p,cs,t,c=self.setup_poll(names,deferred)
+        self.assertEqual(p.step(),{})
+        for n in names[:2]:
+            self.assertEqual(len(cs[n].calls),1)
+            cs[n].calls[0][1].complete=True
+        c.ns=1
+        self.assertEqual(p.step(),{"amcl":"active","map_server":"active"})
+        c.ns=7_999_999_999
+        self.assertFalse(any(n in p.step() for n in names[2:]))
+        self.assertTrue(all(not cs[n].calls for n in names[2:]))
+        c.ns=8_000_000_000;p.step()
+        for n in names[2:]:
+            self.assertEqual([ns for ns,_ in cs[n].calls],[8_000_000_000])
+            self.assertEqual(p.report()["first_request_elapsed_ns"][n],8_000_000_000)
+        for n in names[:2]:
+            self.assertEqual(p.report()["first_request_elapsed_ns"][n],0)
+        p.step()
+        self.assertTrue(all(len(cs[n].calls)==1 for n in names[2:]))
+    def test_delayed_unavailable_service_never_catches_up(self):
+        p,cs,t,c=self.setup_poll(("planner_server",),{"planner_server":8_000_000_000})
+        p.step();cs["planner_server"].ready=False;c.ns=10_000_000_000;p.step()
+        self.assertEqual(cs["planner_server"].calls,[])
+        c.ns=30_000_000_000;cs["planner_server"].ready=True;p.step();p.step()
+        self.assertEqual(len(cs["planner_server"].calls),1)
+        self.assertEqual(p.report()["first_request_elapsed_ns"]["planner_server"],30_000_000_000)
+    def test_deferral_rejects_unknown_and_invalid(self):
+        for invalid in ({"missing":8},{"amcl":-1},{"amcl":True},{"amcl":1.5}):
+            with self.subTest(invalid=invalid),self.assertRaises(ValueError):
+                self.setup_poll(defer=invalid)
 if __name__=="__main__":unittest.main(verbosity=2)
