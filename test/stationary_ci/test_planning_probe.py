@@ -69,6 +69,49 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(p.phase,"hold");self.assertFalse(p.report["passed"])
         self.tick(p,n,11_150_000_000,3_200_000_000)
         self.assertTrue(p.report["passed"]);self.assertEqual(len(n.client.sent),1)
+    def pending_result(self,p=None,clock=2_005_000_000):
+        probe=m.PlanningProbe();node=Node()
+        if p is not None:node.client.handle.out.value.result.path=p
+        self.tick(probe,node,10_000_000_000);self.tick(probe,node,10_010_000_000)
+        node.client.ack.ready=True;self.tick(probe,node,10_020_000_000)
+        node.client.handle.out.ready=True;self.tick(probe,node,10_025_000_000,clock)
+        return probe,node
+    def test_clock_lag_requires_observed_clock_confirmation(self):
+        probe,node=self.pending_result()
+        self.assertEqual(probe.phase,"clock_confirm")
+        self.assertEqual(probe.report["clock_confirmation"]["clock_at_result_ns"],2_005_000_000)
+        self.assertFalse(probe.report["path"]["checks"]["path_stamp_in_request_epoch"])
+        self.tick(probe,node,10_050_000_000,2_099_999_999)
+        self.assertEqual(probe.phase,"clock_confirm")
+        self.tick(probe,node,10_060_000_000,2_100_000_000)
+        self.assertEqual(probe.phase,"hold");self.assertTrue(probe.report["path"]["passed"])
+        self.assertEqual(probe.report["clock_confirmation"]["validation_clock_ns"],2_100_000_000)
+        self.tick(probe,node,11_060_000_000,3_100_000_000)
+        self.assertTrue(probe.report["passed"]);self.assertEqual(len(node.client.sent),1)
+    def test_clock_timeout_even_if_late_clock_catches_up(self):
+        probe,node=self.pending_result()
+        self.tick(probe,node,10_275_000_001,2_200_000_000)
+        self.assertEqual(probe.report["blocker"],"path_clock_confirmation_timeout")
+        self.assertFalse(probe.report["passed"]);self.assertEqual(len(node.client.sent),1)
+    def test_clock_regression_and_lost_gate_rejected(self):
+        probe,node=self.pending_result()
+        self.tick(probe,node,10_050_000_000,2_004_999_999)
+        self.assertEqual(probe.report["blocker"],"clock_regressed_during_confirmation")
+        probe,node=self.pending_result()
+        self.tick(probe,node,10_050_000_000,2_100_000_000,ready=False)
+        self.assertEqual(probe.report["blocker"],"stationary_or_scan_gate_lost")
+    def test_stale_or_invalid_future_result_never_deferred(self):
+        p=path();p.header=header(1_999_999_999)
+        probe,node=self.pending_result(p)
+        self.assertEqual(probe.report["blocker"],"path_contract_failed")
+        p=path();p.poses[-1].pose.position.x=3.
+        probe,node=self.pending_result(p)
+        self.assertEqual(probe.report["blocker"],"path_contract_failed")
+    def test_endpoint_change_during_clock_confirmation_rejected(self):
+        probe,node=self.pending_result()
+        node.nodes.append(("planner_server","/"))
+        self.tick(probe,node,10_050_000_000,2_100_000_000)
+        self.assertEqual(probe.report["blocker"],"planner_endpoint_changed")
     def test_expired_or_lost_gate_has_no_retry(self):
         p=m.PlanningProbe();n=Node();self.tick(p,n,10_000_000_000);self.tick(p,n,10_010_000_000)
         self.tick(p,n,14_010_000_001);self.assertEqual(p.report["blocker"],"planning_wall_deadline_no_retry")

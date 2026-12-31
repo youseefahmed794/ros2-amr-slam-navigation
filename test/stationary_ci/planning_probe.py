@@ -9,6 +9,7 @@ MAX_POINTS=4096
 ENDPOINT_TOL_M=0.25
 PLAN_WAIT_NS=4_000_000_000
 STOP_HOLD_NS=1_000_000_000
+CLOCK_CONFIRM_WAIT_NS=250_000_000
 
 def finite(v):
     return all(math.isfinite(x) for x in v)
@@ -109,7 +110,7 @@ class PlanningProbe:
                 self.request_ns=clock_ns;self.sent_ns=now;self.start_xy=tuple(start_xy)
                 self.report.update(request_attempts=1,request_source_ns=clock_ns,start_reference_map_tf_xy=list(start_xy))
                 self.phase="accept";self.future=self.client.send_goal_async(goal);return
-            if self.phase in ("accept","result") and now-self.sent_ns>PLAN_WAIT_NS:
+            if self.phase in ("accept","result","clock_confirm") and now-self.sent_ns>PLAN_WAIT_NS:
                 self.fail("planning_wall_deadline_no_retry");return
             if self.phase=="accept":
                 if not self.future.done():return
@@ -127,9 +128,41 @@ class PlanningProbe:
                     self.fail("planner_terminal_result_not_success");return
                 if not sole_planner_server(node,query):
                     self.fail("planner_endpoint_changed");return
-                metrics=validate_path(result.result.path,self.start_xy,grid,self.request_ns,clock_ns)
+                self.pending_path=result.result.path
+                self.result_observed_ns=now
+                self.result_clock_ns=clock_ns
+                self.report["clock_confirmation"]={"clock_at_result_ns":clock_ns,
+                    "wait_limit_wall_ns":CLOCK_CONFIRM_WAIT_NS,"confirmed":False}
+                metrics=validate_path(self.pending_path,self.start_xy,grid,self.request_ns,clock_ns)
+                self.report["path"]=metrics
+                # DDS action results and /clock are separate streams. A result may
+                # arrive before the observer's corresponding clock sample.
+                # Only defer an otherwise valid path with exactly this upper-bound
+                # failure. Never modify a timestamp or permit a stale path.
+                checks=metrics["checks"];t=metrics.get("path_stamp_ns")
+                if (t is not None and t>clock_ns and
+                        set(k for k,v in checks.items() if not v)=={"path_stamp_in_request_epoch"}):
+                    self.phase="clock_confirm";return
+                if not metrics["passed"]:self.fail("path_contract_failed");return
+                self.report["clock_confirmation"].update(confirmed=True,
+                    validation_clock_ns=clock_ns,wait_wall_ms=0.)
+                self.hold_ns=now;self.phase="hold";return
+            if self.phase=="clock_confirm":
+                if clock_ns<self.result_clock_ns:
+                    self.fail("clock_regressed_during_confirmation");return
+                if now-self.result_observed_ns>CLOCK_CONFIRM_WAIT_NS:
+                    self.report["clock_confirmation"].update(last_clock_ns=clock_ns,
+                        wait_wall_ms=(now-self.result_observed_ns)/1e6)
+                    self.fail("path_clock_confirmation_timeout");return
+                self.report["clock_confirmation"]["last_clock_ns"]=clock_ns
+                if clock_ns<stamp_ns(self.pending_path.header):return
+                if not sole_planner_server(node,query):
+                    self.fail("planner_endpoint_changed");return
+                metrics=validate_path(self.pending_path,self.start_xy,grid,self.request_ns,clock_ns)
                 self.report["path"]=metrics
                 if not metrics["passed"]:self.fail("path_contract_failed");return
+                self.report["clock_confirmation"].update(confirmed=True,
+                    validation_clock_ns=clock_ns,wait_wall_ms=(now-self.result_observed_ns)/1e6)
                 self.hold_ns=now;self.phase="hold";return
             if self.phase=="hold" and now-self.hold_ns>=STOP_HOLD_NS:
                 self.phase="done";self.report["passed"]=True
