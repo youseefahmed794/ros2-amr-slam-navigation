@@ -64,6 +64,66 @@ class LifecycleTimeline:
             n:{**r,"pending_age_ns":now-r["pending_since_ns"] if r["pending_since_ns"] is not None else None}
             for n,r in self.items.items()}}
 
+LIFECYCLE_POLL_PERIOD_NS=500_000_000  # at most two requests/s per node
+LIFECYCLE_STATE_MAX_AGE_NS=1_000_000_000  # conservative request-age, no stale active relabel
+
+class BoundedLifecyclePoller:
+    """Read-only GetState cadence; no catch-up bursts or overlapping requests."""
+    def __init__(self,clients,request_factory,timeline,clock=None):
+        self.clients=clients;self.request_factory=request_factory;self.timeline=timeline
+        self.clock=clock or time.monotonic_ns
+        self.next_due={n:None for n in clients}
+        self.pending={}
+        self.last={}
+        self.last_clock=None
+        self.request_count=dict.fromkeys(clients,0)
+
+    def now(self):
+        t=self.clock()
+        if type(t) is not int or t<0 or (self.last_clock is not None and t<self.last_clock):
+            raise RuntimeError("lifecycle monotonic clock invalid")
+        self.last_clock=t
+        return t
+
+    def current(self,now_ns):
+        # Age from request start (conservative), not late processing time.
+        return {n:r["state"] for n,r in self.last.items()
+                if 0<=now_ns-r["request_ns"]<=LIFECYCLE_STATE_MAX_AGE_NS}
+
+    def step(self):
+        for n,c in self.clients.items():
+            now=self.now()
+            pending=self.pending.get(n)
+            if pending is not None and pending["future"].done():
+                response=pending["future"].result()
+                state=response.current_state.label if response else "unknown"
+                self.last[n]={"state":state,"request_ns":pending["request_ns"],
+                              "processed_ns":now}
+                self.timeline.response(n,state)
+                del self.pending[n]
+            # Service absence does not create requests or advance the cadence.
+            # One slow pending future stays pending; never issue overlap/retry.
+            if n not in self.pending and (self.next_due[n] is None or now>=self.next_due[n]) and c.service_is_ready():
+                sent=self.now()
+                self.next_due[n]=sent+LIFECYCLE_POLL_PERIOD_NS
+                self.request_count[n]+=1
+                self.timeline.request(n)
+                future=c.call_async(self.request_factory())
+                self.pending[n]={"future":future,"request_ns":sent}
+        return self.current(self.now())
+
+    def report(self):
+        t=self.clock()
+        current=self.current(t)
+        return {"request_period_ns":LIFECYCLE_POLL_PERIOD_NS,
+                "state_max_request_age_ns":LIFECYCLE_STATE_MAX_AGE_NS,
+                "max_pending_per_node":1,"no_catchup_or_retry":True,
+                "requests":self.request_count.copy(),
+                "pending_age_ns":{n:t-r["request_ns"] for n,r in self.pending.items()},
+                "last_responses":{n:{**r,"request_age_ns":t-r["request_ns"],
+                                     "current":n in current} for n,r in self.last.items()},
+                "current_state_labels":current}
+
 def owned_group_snapshot(pgid):
     """Read-only ps, only process rows belonging to the newly owned group."""
     try:
@@ -721,6 +781,7 @@ def observe(out):
     positive_prior=PositivePriorExperiment()
     freshness=StationaryFreshnessExperiment()
     lifecycle_timeline=LifecycleTimeline(EXPECTED_NODES)
+    lifecycle_poller=None
     rclpy.init(args=["--ros-args","--disable-rosout-logs","--disable-external-lib-logs"])
     try:
         node=Node("warehouse_stationary_observer",enable_rosout=False)
@@ -776,18 +837,11 @@ def observe(out):
         node.create_subscription(Twist,"/cmd_vel",twist_cb,qos)
         tf=Buffer();listener=TransformListener(tf,node)
         clients={n:node.create_client(GetState,"/"+n+"/get_state") for n in EXPECTED_NODES}
-        future={};states={};deadline=time.monotonic()+RUN_SECONDS-5;stable_since=None
+        lifecycle_poller=BoundedLifecyclePoller(clients,GetState.Request,lifecycle_timeline)
+        states={};deadline=time.monotonic()+RUN_SECONDS-5;stable_since=None
         while time.monotonic()<deadline:
             rclpy.spin_once(node,timeout_sec=.1)
-            for n,c in clients.items():
-                if n not in future and c.service_is_ready():
-                    lifecycle_timeline.request(n)
-                    future[n]=c.call_async(GetState.Request())
-                f=future.get(n)
-                if f is not None and f.done():
-                    response=f.result();states[n]=response.current_state.label if response else "unknown"
-                    lifecycle_timeline.response(n,states[n])
-                    future.pop(n)
+            states=lifecycle_poller.step()
             ready={
                 **valid,
                 "clock_advances":len(clock)==2 and clock[1]-clock[0]>=.25,
@@ -838,6 +892,7 @@ def observe(out):
         report["startup_lifecycle_diagnostic_only"]=True
         report["no_requested_nomotion_updates"]=freshness.request_attempts==0
         report["lifecycle_timeline"]=lifecycle_timeline.report()
+        report["bounded_lifecycle_polling"]=lifecycle_poller.report() if lifecycle_poller else {"unavailable":True}
         report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.request_attempts==0)
         if node:node.destroy_node()
         rclpy.shutdown()
