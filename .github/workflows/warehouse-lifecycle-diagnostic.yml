@@ -1,0 +1,85 @@
+name: Warehouse Startup Lifecycle and Cleanup Diagnostic
+on:
+  pull_request:
+    branches: [ review/warehouse-stationary-freshness ]
+    paths:
+      - 'test/stationary_ci/**'
+      - '.github/workflows/warehouse-lifecycle-diagnostic.yml'
+permissions:
+  contents: read
+jobs:
+  stationary:
+    if: github.head_ref == 'review/warehouse-lifecycle-diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    container:
+      image: ros:jazzy-ros-base
+    env:
+      ROS_DOMAIN_ID: '108'
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+      ROS_STATIC_PEERS: ''
+      GZ_IP: '127.0.0.1'
+      GZ_PARTITION: warehouse-stationary-ci-${{ github.run_id }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install official distro dependencies in disposable CI container
+        shell: bash
+        run: |
+          set -eo pipefail
+          df -h .
+          grep -E "^(MemTotal|MemAvailable|SwapTotal|SwapFree):" /proc/meminfo
+          test "$(df -Pk . | awk 'NR==2{print $4}')" -ge 5242880
+          timeout --signal=TERM --kill-after=5s 240s bash -c 'apt-get update && apt-get install -y --no-install-recommends python3-colcon-common-extensions python3-numpy python3-matplotlib python3-yaml python3-pil ros-jazzy-navigation2 ros-jazzy-nav2-bringup ros-jazzy-nav2-simple-commander ros-jazzy-slam-toolbox ros-jazzy-ros-gz ros-jazzy-robot-state-publisher ros-jazzy-joint-state-publisher ros-jazzy-rviz2 libgl1-mesa-dri xvfb xauth procps git'
+          rm -rf /var/lib/apt/lists/*
+      - name: Native typed message and offline guards (no ROS node)
+        shell: bash
+        run: |
+          set -eo pipefail
+          source /opt/ros/jazzy/setup.bash
+          REQUIRE_TYPED_PRIOR_TEST=1 python3 -B test/stationary_ci/test_positive_prior.py
+          REQUIRE_TYPED_PRIOR_TEST=1 python3 -B test/stationary_ci/test_stationary_freshness.py
+          python3 -B test/stationary_ci/test_lifecycle_diagnostic.py
+      - name: Build staged source with motion bridge removed
+        shell: bash
+        run: |
+          set -eo pipefail
+          test "$(df -Pk . | awk 'NR==2{print $4}')" -ge 2097152
+          mkdir -p /tmp/warehouse_stationary_ws/src/amr_slam_navigation
+          test "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" = '${{ github.event.pull_request.head.sha }}'
+          git -c safe.directory="$GITHUB_WORKSPACE" archive HEAD | tar -x -C /tmp/warehouse_stationary_ws/src/amr_slam_navigation
+          python3 -B test/stationary_ci/stationary.py --strip-bridge /tmp/warehouse_stationary_ws/src/amr_slam_navigation/config/gazebo_bridge.yaml
+          python3 -B test/stationary_ci/stationary.py --stage-positive-prior /tmp/warehouse_stationary_ws/src/amr_slam_navigation/config/nav2_params.yaml
+          source /opt/ros/jazzy/setup.bash
+          cd /tmp/warehouse_stationary_ws
+          timeout --signal=TERM --kill-after=5s 150s colcon build --packages-select amr_slam_navigation --parallel-workers 2 --cmake-args -DBUILD_TESTING=OFF
+      - name: Stationary startup only, lifecycle and owned cleanup trace (no update requests)
+        shell: bash
+        run: |
+          set -eo pipefail
+          source /opt/ros/jazzy/setup.bash
+          source /tmp/warehouse_stationary_ws/install/setup.bash
+          timeout --signal=TERM --kill-after=10s 135s python3 -B test/stationary_ci/stationary.py --run /tmp/warehouse_stationary_evidence
+      - name: Print bounded evidence even on failure
+        if: always()
+        shell: bash
+        run: |
+          for f in /tmp/warehouse_stationary_evidence/result.json /tmp/warehouse_stationary_evidence/observation.json /tmp/warehouse_stationary_evidence/observer.log /tmp/warehouse_stationary_evidence/launch.log; do
+            if [ -f "$f" ]; then echo "=== $f ==="; tail -n 100 "$f"; fi
+          done
+          if [ -f /tmp/warehouse_stationary_evidence/launch_before_cleanup.log ]; then
+            echo '=== pre-cleanup launch head (bounded) ==='
+            head -n 200 /tmp/warehouse_stationary_evidence/launch_before_cleanup.log
+            echo '=== pre-cleanup launch tail (bounded) ==='
+            tail -n 120 /tmp/warehouse_stationary_evidence/launch_before_cleanup.log
+            echo '=== pre-cleanup relevant lifecycle lines (bounded) ==='
+            grep -Ei 'lifecycle_manager|map_server|amcl|transition|timeout|failed|error|exception|waiting for' /tmp/warehouse_stationary_evidence/launch_before_cleanup.log | head -n 160 || true
+          fi
+          if [ -f /tmp/warehouse_stationary_evidence/launch.log ]; then
+            echo '=== bounded AMCL initialization and no-motion update evidence ==='
+            grep -E 'initialPoseReceived|Setting pose|initial pose request|initialpose message is malformed|Ignoring initial pose|out of the size of map|Requesting no-motion update' /tmp/warehouse_stationary_evidence/launch.log | head -n 40 || true
+          fi
