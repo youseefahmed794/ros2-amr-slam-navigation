@@ -872,10 +872,20 @@ def observe(out):
                     amcl_live.messages+amcl_latched.messages,tf_prior)
             if all(ready.values()):
                 stable_since=stable_since or time.monotonic()
-                if time.monotonic()-stable_since>=3:
+                if time.monotonic()-stable_since>=3 and freshness.phase=="startup":
                     report["startup_original_gate_passed"]=True
-                    break  # diagnostic startup only; do not enter freshness/request phases
+                    freshness.begin_hold(positive_prior.clock_ns,time.monotonic_ns())
             else:stable_since=None
+            if freshness.phase!="startup":
+                fresh_tf=False
+                if freshness.phase in ("passive","request_ready","between","await_epoch") and positive_prior.scan_ns is not None and positive_prior.scan_frame:
+                    try:
+                        scan_time=Time(nanoseconds=positive_prior.scan_ns,clock_type=ClockType.ROS_TIME)
+                        fresh_tf=tf.can_transform("odom","base_footprint",scan_time) and tf.can_transform("base_footprint",positive_prior.scan_frame,scan_time)
+                    except Exception:pass
+                freshness.step(node,Empty,positive_prior.clock_ns,positive_prior.clock_fault,
+                    positive_prior.fresh(time.monotonic_ns()),fresh_tf,ready)
+                if freshness.phase in ("done","failed"):break
     except Exception as exc:
         report["error"]=str(exc)
     finally:
@@ -889,11 +899,11 @@ def observe(out):
         report["original_runtime_gate_passed"]=bool(report.get("startup_original_gate_passed",False) and all(report.get("checks",{}).values()))
         report["positive_prior_experiment"]=positive_prior.report()
         report["stationary_freshness_experiment"]=freshness.report()
-        report["startup_lifecycle_diagnostic_only"]=True
+        report["startup_lifecycle_diagnostic_only"]=False
         report["no_requested_nomotion_updates"]=freshness.request_attempts==0
         report["lifecycle_timeline"]=lifecycle_timeline.report()
         report["bounded_lifecycle_polling"]=lifecycle_poller.report() if lifecycle_poller else {"unavailable":True}
-        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.request_attempts==0)
+        report["passed"]=bool(report["original_runtime_gate_passed"] and report["positive_prior_experiment"]["experiment_observation_ok"] and freshness.completed)
         if node:node.destroy_node()
         rclpy.shutdown()
         out.write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
