@@ -2,6 +2,7 @@
 
 No ROS imports or hardware access; tests use only injected fakes.
 """
+from numbers import Integral
 from .runtime_guard_contract import (
     SECOND, MAX_AGE, STOP_HOLD, Sample, Lifecycle, Ack, Result, stamp,
     fresh, recent_since, valid_id, finite_pair, cancellation, normal_terminal,
@@ -94,8 +95,10 @@ class Witness:
 def goal_id(value):
     try:
         raw=tuple(value.uuid)
-        if len(raw)!=16 or any(type(n) is not int or not 0<=n<=255 for n in raw):return None
-        result=bytes(raw)
+        # Jazzy fixed uint8 arrays deserialize to NumPy integral scalars.
+        # Preserve exact bytes: reject bool, floats, out-of-range and wrong size.
+        if len(raw)!=16 or any(not isinstance(n,Integral) or isinstance(n,bool) or not 0<=n<=255 for n in raw):return None
+        result=bytes(int(n) for n in raw)
         return result if valid_id(result) else None
     except (AttributeError,TypeError,ValueError):
         return None

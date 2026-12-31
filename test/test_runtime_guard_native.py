@@ -88,6 +88,12 @@ class NativeContracts(unittest.TestCase):
     def test_native_uuid_roundtrip_and_zero_invalid(self):
         self.assertEqual(goal_id(self.roundtrip(self.uuid(self.expected))),self.expected)
         self.assertIsNone(goal_id(self.roundtrip(self.uuid(bytes(16)))))
+        import numpy
+        from types import SimpleNamespace
+        self.assertEqual(goal_id(SimpleNamespace(uuid=numpy.asarray(list(self.expected),dtype=numpy.uint8))),self.expected)
+        for bad in (numpy.ones(16,dtype=numpy.bool_),numpy.ones(16,dtype=numpy.float64),
+                    numpy.full(16,256,dtype=numpy.int64),numpy.ones(15,dtype=numpy.uint8)):
+            self.assertIsNone(goal_id(SimpleNamespace(uuid=bad)))
     def test_native_ack_and_terminal_are_separate(self):
         n=SECOND
         ack=matched_ack(self.ack(self.expected,self.CancelGoal.Response.ERROR_NONE),n+1)

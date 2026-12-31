@@ -98,4 +98,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(goal_id(S(uuid=GOAL)),bytes(GOAL))
         self.assertIsNone(goal_id(S(uuid=[0]*16)))
         self.assertIsNone(goal_id(S(uuid=[True]*16)))
+        self.assertIsNone(goal_id(S(uuid=[1.0]*16)))
+        self.assertIsNone(goal_id(S(uuid=[256]*16)))
+        self.assertIsNone(goal_id(S(uuid=[-1]*16)))
+        self.assertIsNone(goal_id(S(uuid=[1]*15)))
 if __name__=="__main__":unittest.main()
